@@ -56,9 +56,9 @@ priv fn proj_diff_sort_strs(mut items: Vec<str>) -> Vec<str> {
     for i in 0..items.len() {
         idx.push(i)
     }
-    idx.sort_by(|a: u64, b: u64| -> Ordering {
+    idx.sort_by { a: u64, b: u64 =>
         proj_str_cmp(items[a], items[b])
-    })
+    }
     let out: Vec<str> = Vec.with_capacity<str>(items.len())
     for i in 0..idx.len() {
         out.push(items[idx[i]].clone())
@@ -84,7 +84,7 @@ priv fn proj_diff_spans_json(items: [ProjDiffSpan]) -> PJson {
 }
 
 priv fn proj_diff_merge_vec(mut spans: Vec<ProjDiffSpan>) -> Vec<ProjDiffSpan> {
-    spans.sort_by(|a: ProjDiffSpan, b: ProjDiffSpan| -> Ordering {
+    spans.sort_by { a: ProjDiffSpan, b: ProjDiffSpan =>
         if a.lo < b.lo {
             Ordering.Less
         } else if a.lo > b.lo {
@@ -96,7 +96,7 @@ priv fn proj_diff_merge_vec(mut spans: Vec<ProjDiffSpan>) -> Vec<ProjDiffSpan> {
         } else {
             Ordering.Equal
         }
-    })
+    }
     let merged: Vec<ProjDiffSpan> = []
     for i in 0..spans.len() {
         let sp = spans[i]
@@ -425,6 +425,9 @@ priv fn proj_diff_same_overlap(a: PJson, b: PJson, rate_v: PJson) -> bool fails 
     if !pjson_truthy(pjson_get(a, "audio") ?? PJson.Bool(true)) {
         return true
     }
+    if a_at != b_at && pjson_get(a, "gain_db") is .Some(gv) && pjson_is_arr(gv) && pjson_arr_len(gv) > 1 {
+        return false
+    }
     let fade_in = pjson_truthy(pjson_get(a, "fade_in") ?? PJson.Null)
     let fade_out = pjson_truthy(pjson_get(a, "fade_out") ?? PJson.Null)
     if (fade_in || fade_out) && a_in != b_in {
@@ -482,7 +485,7 @@ priv fn proj_diff_effect_names(kind: str) -> str {
         return "scale_x scale_y evolution seed octaves amount"
     }
     if kind == "turbulent_displace" {
-        return "scale_x scale_y evolution seed octaves dx dy edge"
+        return "scale_x scale_y evolution seed octaves dx dy edge ramp"
     }
     if kind == "corner_pin" {
         return "src corners"

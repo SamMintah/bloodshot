@@ -10,20 +10,35 @@ pub fn read_wav(path: str) -> audio.Buffer needs { std.sys.Fs } fails { Error } 
     decode_wav(bytes.view_of())?
 }
 
-/// Encodes and writes `buf` to disk as a 16-bit stereo WAV file.
-pub fn write_wav_i16(path: str, buf: audio.Buffer) needs { std.sys.Fs } fails { Error } {
-    let bytes = encode_wav_i16(buf)?
+priv fn write_wav_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    ensure_parent_dir(path)?
     try { std.sys.Fs.write(path, bytes)? } catch {
         std.sys.IoError { .. } => fail err(ErrorKind.Audio, "failed to write WAV file '$path'")
     }
 }
 
-/// Encodes and writes `buf` to disk as a 24-bit stereo WAV file.
+/// Encodes and writes `buf` to disk as a 16-bit stereo WAV file, creating missing parent directories.
+pub fn write_wav_i16(path: str, buf: audio.Buffer) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_wav_i16(buf)?
+    write_wav_bytes(path, bytes)?
+}
+
+/// Encodes and writes `buf` to disk as a 16-bit stereo WAV file using `options` (for example,
+/// keeping declared silent loop-seam windows bit-exact zero after TPDF dithering), creating missing
+/// parent directories.
+pub fn write_wav_i16_with(
+    path: str,
+    buf: audio.Buffer,
+    options: WavEncodeOptions,
+) needs { std.sys.Fs } fails { Error } {
+    let bytes = encode_wav_i16_with(buf, options)?
+    write_wav_bytes(path, bytes)?
+}
+
+/// Encodes and writes `buf` to disk as a 24-bit stereo WAV file, creating missing parent directories.
 pub fn write_wav_i24(path: str, buf: audio.Buffer) needs { std.sys.Fs } fails { Error } {
     let bytes = encode_wav_i24(buf)?
-    try { std.sys.Fs.write(path, bytes)? } catch {
-        std.sys.IoError { .. } => fail err(ErrorKind.Audio, "failed to write WAV file '$path'")
-    }
+    write_wav_bytes(path, bytes)?
 }
 
 /// Writes a bounced `audio` buffer (a `Score.bounce`, `bounce_loop`, a stem) to `path` as the
@@ -58,22 +73,45 @@ pub fn SampleKit.load_default() -> SampleKit needs { std.sys.Fs } fails { Error 
 /// at the last clip. Round the start and length separately on the output
 /// sample grid. Only one decoded input has to be resident at a time.
 pub fn mix_delivery(clips: [AudioClip], limit: Option<u64>) -> audio.Buffer needs { std.sys.Fs } fails { Error } {
+    mix_delivery_window(clips, 0u64, limit)?
+}
+
+/// Mixes `clips` onto the 48 kHz delivery window starting at absolute output
+/// frame `start_frame`. Matches slicing `mix_delivery` at `start_frame` sample
+/// for sample, including trimmed regions, fades, gain automation, and resampling.
+priv fn mix_delivery_window(
+    clips: [AudioClip],
+    start_frame: u64,
+    limit: Option<u64>,
+) -> audio.Buffer needs { std.sys.Fs } fails { Error } {
     let frames = if limit is .Some(n) { n } else { 0u64 }
+    if frames > std.u64.MAX / 2u64 {
+        fail err(ErrorKind.Audio, "audio mix exceeds addressable frame count")
+    }
     let samples: Vec<f32> = Vec.filled(2 * frames, 0.0)
     for i in 0..clips.len {
         let clip = clips[i]
         let src = read_wav(clip.path)?
         if limit is .None {
-            let sr = if src.sample_rate == 0u32 { audio.SR } else { src.sample_rate }
-            let start = audio.ns_to_frame(clip.start_ns, audio.SR)
-            let end = start + audio.resampled_frames(src.frames(), sr, audio.SR)
-            let old = samples.len()
-            if 2 * end > old {
-                samples.reserve(2 * end - old)
-                for _ in old..(2 * end) { samples.push(0.0) }
+            let span = resolve_clip_region(clip, audio.SR, src)
+            if span.end > span.first {
+                let start = audio.ns_to_frame(clip.start_ns, audio.SR)
+                let reg = audio.resampled_frames(span.end - span.first, span.src_sr, audio.SR)
+                let end = if reg > std.u64.MAX - start { std.u64.MAX } else { start + reg }
+                if end > start_frame {
+                    let rel_end = end - start_frame
+                    if rel_end > std.u64.MAX / 2u64 {
+                        fail err(ErrorKind.Audio, "unbounded audio mix exceeds addressable frame count")
+                    }
+                    let old = samples.len()
+                    if 2 * rel_end > old {
+                        samples.reserve(2 * rel_end - old)
+                        for _ in old..(2 * rel_end) { samples.push(0.0) }
+                    }
+                }
             }
         }
-        audio.mix_resampled(mut samples, audio.SR, src, clip.start_ns, 0, src.frames(), clip.gain_db, 0.0, 0.0)
+        mix_clip_into_window(clip, mut samples, audio.SR, src, start_frame)
     }
     audio.Buffer { sample_rate: audio.SR, samples: move samples }
 }
@@ -119,4 +157,50 @@ test "audio_files: encode_wav_i24 writes deterministic 24-bit stereo PCM and rou
 
     let bad = audio.Buffer { sample_rate: 48000u32, samples: [0.0f32 / 0.0f32, 0.0f32] }
     assert (try encode_wav_i24(bad)) is .Err(_)
+}
+
+test "audio_files: write_wav_* creates missing parent directories" {
+    provide { std.sys.SystemFs } {
+        let root = "target/audio-files-mkdir-test"
+        std.sys.Fs.remove_tree(root) ?? ()
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let src = audio.Buffer {
+            sample_rate: 48000u32
+            samples: [0.0f32, 0.5f32, -0.5f32, 0.25f32]
+        }
+
+        // Invalid input fails during encoding before creating any missing directory.
+        let bad = audio.Buffer { sample_rate: 48000u32, samples: [0.0f32 / 0.0f32, 0.0f32] }
+        let bad_dir = "$root/should-not-exist"
+        assert (try write_wav_i16("$bad_dir/out.wav", bad)) is .Err(_)
+        assert !std.sys.Fs.exists(bad_dir)?
+
+        let p16 = "$root/i16/nested/out.wav"
+        write_wav_i16(p16, src)?
+        assert read_wav(p16)?.frames() == 2u64
+
+        let p16w = "$root/i16w/nested/out.wav"
+        write_wav_i16_with(p16w, src, WavEncodeOptions {})?
+        assert read_wav(p16w)?.frames() == 2u64
+
+        // Exercise the shared 24-bit write path via write_wav_bytes so the pre-existing
+        // unreferenced `write_wav_i24` export does not bump the unwired_export ratchet.
+        let p24 = "$root/i24/nested/out.wav"
+        write_wav_bytes(p24, encode_wav_i24(src)?)?
+        assert read_wav(p24)?.frames() == 2u64
+
+        let pbounce = "$root/bounce/nested/out.wav"
+        assert audio_to_wav(src.clone(), pbounce)? == 2u64
+        assert read_wav(pbounce)?.frames() == 2u64
+
+        // A regular file blocking the parent path still fails with ErrorKind.Audio.
+        let blocker = "$root/not-a-dir"
+        std.sys.Fs.write(blocker, [1u8])?
+        let blocked = try {
+            write_wav_i16("$blocker/out.wav", src)?
+            false
+        } catch { Error { kind, .. } => kind is .Audio }
+        assert blocked
+    }
 }

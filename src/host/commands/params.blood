@@ -105,6 +105,7 @@ pub struct FilmParams {
     priv bound: Vec<BoundParam> = []
     priv take_clock: Option<TakeClock> = .None
     priv cli_overrides_applied: bool = false
+    priv resume_env: str = "{}"
 }
 
 pub fn FilmParams.parse(args: Vec<str>) -> FilmParams fails { cli.Usage } {
@@ -183,7 +184,7 @@ impl cli.Value for CueTarget {
 pub fn FilmCli.resolve_around(mut options: FilmCli, fps: Fps, duration_ns: u64) fails { Error } {
     if options.around is .Some(target) && target is .Action(span) {
         let pad: u64 = 0
-        if options.pad is .Some(raw) {
+        if options.padding is .Some(raw) {
             let s = raw.trim()
             if s.len == 0 || s.starts_with("-") {
                 fail err(ErrorKind.Cli, "--pad expects a non-negative duration (250ms, 0.25s or f12)")
@@ -292,16 +293,18 @@ pub fn FilmParams.integer(mut p: FilmParams, move spec: IntParam) -> i64 fails {
     current
 }
 
+priv const PARAM_BOOL_FORMAT: str = "true, false, 1, or 0"
+
 pub fn FilmParams.boolean(mut p: FilmParams, move spec: BoolParam) -> bool fails { Error } {
     let edits = p.edits(spec.name)?
     let current = spec.initial
     for value in edits {
-        if value == "true" { current = true }
-        else if value == "false" { current = false }
-        else { fail bad_set(spec.name, value, "true or false") }
+        if value == "true" || value == "1" { current = true }
+        else if value == "false" || value == "0" { current = false }
+        else { fail bad_set(spec.name, value, PARAM_BOOL_FORMAT) }
     }
     p.bound.push(BoundParam {
-        name: spec.name, domain: param_domain(spec.domain), kind: "bool", help: spec.help, format: "true or false"
+        name: spec.name, domain: param_domain(spec.domain), kind: "bool", help: spec.help, format: PARAM_BOOL_FORMAT
         initial: std.json.encode(spec.initial), value: std.json.encode(current)
     })
     current
@@ -457,7 +460,15 @@ pub fn FilmParams.finish(move p: FilmParams) -> Option<FilmCli> needs { std.sys.
         }
         return .None
     }
-    .Some(p.opts)
+    let resolved = format_resolved_params_json(p.bound.view_of())
+    let resume_env = p.resume_env.clone()
+    let opts = move p.opts
+    // Carry the canonical resolved parameter object (and, on --resume, any active renderer
+    // env overrides) into `run_scene_cli` without adding a synthetic CLI flag to `FilmCli`
+    // (whose `@derive(cli.Command)` exposes every field) or changing `run_scene_cli`'s `needs`.
+    opts.params_json = .Some(pack_resume_payload(resolved, if opts.resume { resume_env } else { "{}" }))
+    opts.sets = []
+    .Some(opts)
 }
 
 test "bloodshot.params: repeated assignments compose in order and a fresh invocation restores defaults" {
@@ -506,6 +517,23 @@ test "bloodshot.params: repeated typed edits preserve signed numbers, alpha and 
     assert list.at(3)?.get("value")? == std.json.Value.Str { value: "#0055ff80" }
     assert list.at(4)?.get("value")? == std.json.Value.Str { value: label }
     assert list.at(4)?.get("help")? == std.json.Value.Str { value: "a \"quote\"" }
+}
+
+test "bloodshot.params: BoolParam accepts 1 and 0 alongside true and false and rejects other values" {
+    let p1 = FilmParams.parse(["--set", "ON=1", "--set", "OFF=0"])?
+    assert p1.boolean(BoolParam { name: "ON", initial: false })?
+    assert !p1.boolean(BoolParam { name: "OFF", initial: true })?
+    p1.check_names()?
+    let p2 = FilmParams.parse(["--set", "ON=1", "--set", "ON=0", "--set", "ON=true", "--set", "ON=false"])?
+    assert !p2.boolean(BoolParam { name: "ON", initial: true })?
+    for bad in ["2", "-1", "01", "10", "yes", "no", "TRUE", "FALSE", ""] {
+        let pb = FilmParams.parse(["--set", "ON=$bad"])?
+        let refused = try {
+            let _ = pb.boolean(BoolParam { name: "ON", initial: false })?
+            false
+        } catch { Error { kind, .. } => kind is ErrorKind.Cli }
+        assert refused
+    }
 }
 
 test "bloodshot.params: a later replacement cannot mask a bad edit" {

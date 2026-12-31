@@ -159,14 +159,14 @@ test "bloodshot.field: from_events growth, decay, energy scaling, and modes" {
     let evs = Events.from_vec([
         Event {
             t: dur_s(1.0),
-            pos: v3(0.0, 0.0, 0.0),
+            position: v3(0.0, 0.0, 0.0),
             energy_j: 2.0,
             kind: .Impact { other_id: 1u32, impulse_ns: 5.0 },
             seed: 1u64,
         },
         Event {
             t: dur_s(1.0),
-            pos: v3(0.0, 0.0, 0.0),
+            position: v3(0.0, 0.0, 0.0),
             energy_j: 0.0,
             kind: .Splash { volume_m3: 0.01 },
             seed: 2u64,
@@ -268,9 +268,9 @@ test "bloodshot.vec_field: primitives, divergence-free curl, wind, and VecGrid t
 }
 
 test "bloodshot.color_field: const, rgb, ramp, mix, and hash" {
-    let red = bloodshot.color.Rgb.new(1.0, 0.0, 0.0)
-    let blue = bloodshot.color.Rgb.new(0.0, 0.0, 1.0)
-    let green = bloodshot.color.Rgb.new(0.0, 1.0, 0.0)
+    let red = color.Rgb.new(1.0, 0.0, 0.0)
+    let blue = color.Rgb.new(0.0, 0.0, 1.0)
+    let green = color.Rgb.new(0.0, 1.0, 0.0)
 
     let cr = ColorField.const(red)
     assert cr.at(v3(0.0, 0.0, 0.0)) == red
@@ -288,7 +288,7 @@ test "bloodshot.color_field: const, rgb, ramp, mix, and hash" {
     assert ramp.at(v3(2.0, 0.0, 0.0)) == blue
     let mid = ramp.at(v3(0.25, 0.0, 0.0))
     assert approx(mid.r, 0.5, 1.0e-6) && approx(mid.g, 0.5, 1.0e-6) && approx(mid.b, 0.0, 1.0e-6)
-    assert ColorField.ramp(Field.x(), []).at(v3(0.0, 0.0, 0.0)) == bloodshot.color.Rgb.new(0.0, 0.0, 0.0)
+    assert ColorField.ramp(Field.x(), []).at(v3(0.0, 0.0, 0.0)) == color.Rgb.new(0.0, 0.0, 0.0)
 
     let mx = cr.mix(ColorField.const(blue), Field.const(0.25)).at(v3(0.0, 0.0, 0.0))
     assert approx(mx.r, 0.75, 1.0e-6) && approx(mx.b, 0.25, 1.0e-6)

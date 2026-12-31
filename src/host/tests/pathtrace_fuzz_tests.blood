@@ -297,3 +297,257 @@ test "bloodshot.gpu: dual-axis Knit and Weave grains survive 75-deg grazing and 
         assert wf.x > 0.5 && wf.x <= 1.0
     }
 }
+
+priv fn slab_furnace_px(g: Geometry3D, slab: MeshId, deg: f32, spp: u32, mat: Material3D) -> Vec<f32>
+        needs { Host } fails { Error } {
+    let rad = deg * (3.141592653589793 / 180.0)
+    let eye = v3(0.0, 3.0 * std.f32.sin(rad), 3.0 * std.f32.cos(rad))
+    let s = Scene3D {}
+    let cam = Camera3D { eye, target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 2.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(17u64), spp, bounces: 8u32, denoise_passes: 0u32
+        firefly_limit: 0.0, environment: v3(1.0, 1.0, 1.0)
+    })
+    s.instance(slab, Transform3D.at(v3(0.0, 0.0, -1.0)), mat)
+    trace_size(g, s, 8u32, 8u32)?
+}
+
+priv fn slab_dir_px(g: Geometry3D, slab: MeshId, panel: MeshId, deg: f32, mat: Material3D) -> Vec<f32>
+        needs { Host } fails { Error } {
+    let rad = deg * (3.141592653589793 / 180.0)
+    let eye = v3(0.0, 3.0 * std.f32.sin(rad), 3.0 * std.f32.cos(rad))
+    let s = Scene3D {}
+    let cam = Camera3D { eye, target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 2.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(17u64), spp: 512u32, bounces: 4u32, denoise_passes: 0u32
+        firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0)
+    })
+    s.instance(slab, Transform3D.at(v3(0.0, 0.0, -1.0)), mat)
+    s.directional(panel, v3(0.25, -0.65, -0.72).unit(), 0.0, v3(3.0, 3.0, 3.0))
+    trace_size(g, s, 8u32, 8u32)?
+}
+
+priv fn px_fnv64(px: [f32]) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0..px.len {
+        let b = std.f32.to_bits(px[i]).to_u64()
+        h = ((h ^ b) % 4294967291u64) * 1664525u64 + 1013904223u64
+    }
+    h
+}
+
+test "bloodshot.gpu: OpenPBR fuzz plus subsurface conserves energy at grazing angles" {
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let slab = g.add(Mesh3D.slab(v3(20.0, 20.0, 2.0), 0.0))
+        let panel = g.add(Mesh3D.panel())
+        let r = v3(0.05, 0.05, 0.05)
+        let w = v3(1.0, 1.0, 1.0)
+        let k = v3(0.0, 0.0, 0.0)
+        let spp = 1024u32
+        let ok = true
+        for deg in [0.0f32, 60.0f32, 75.0f32, 82.0f32] {
+            let wf_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, fuzz_weight: 1.0
+            })?
+            let wb_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, subsurface_radius: r
+            })?
+            let wr_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, subsurface_radius: r, subsurface_random_walk: true
+            })?
+            let wfb_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, fuzz_weight: 1.0, subsurface_radius: r
+            })?
+            let wfr_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, fuzz_weight: 1.0, subsurface_radius: r, subsurface_random_walk: true
+            })?
+            let kf_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: k, roughness: 0.5, fuzz_weight: 1.0
+            })?
+            let kfb_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: k, roughness: 0.5, fuzz_weight: 1.0, subsurface_radius: r
+            })?
+            let kfr_px = slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: k, roughness: 0.5, fuzz_weight: 1.0, subsurface_radius: r, subsurface_random_walk: true
+            })?
+            let s0_wf = fuzz_mean(slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, specular_weight: 0.0, fuzz_weight: 1.0, subsurface_radius: r
+            })?).x
+            let s0_wr = fuzz_mean(slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, specular_weight: 0.0, fuzz_weight: 1.0
+                subsurface_radius: r, subsurface_random_walk: true
+            })?).x
+            let s0_kf = fuzz_mean(slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: k, roughness: 0.5, specular_weight: 0.0, fuzz_weight: 1.0
+            })?).x
+            let s0_kr = fuzz_mean(slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: k, roughness: 0.5, specular_weight: 0.0, fuzz_weight: 1.0
+                subsurface_radius: r, subsurface_random_walk: true
+            })?).x
+            let c_wb = fuzz_mean(slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, clearcoat: 0.8, fuzz_weight: 1.0, subsurface_radius: r
+            })?).x
+            let c_wr = fuzz_mean(slab_furnace_px(g, slab, deg, spp, Material3D {
+                albedo: w, roughness: 0.5, clearcoat: 0.8, fuzz_weight: 1.0
+                subsurface_radius: r, subsurface_random_walk: true
+            })?).x
+            assert fuzz_is_finite_nonneg(wfb_px) && fuzz_is_finite_nonneg(wfr_px)
+            assert fuzz_is_finite_nonneg(kfb_px) && fuzz_is_finite_nonneg(kfr_px)
+            let wf = fuzz_mean(wf_px).x
+            let wb = fuzz_mean(wb_px).x
+            let wr = fuzz_mean(wr_px).x
+            let wfb = fuzz_mean(wfb_px).x
+            let wfr = fuzz_mean(wfr_px).x
+            let kf = fuzz_mean(kf_px).x
+            let kfb = fuzz_mean(kfb_px).x
+            let kfr = fuzz_mean(kfr_px).x
+            std.sys.Stdio.eprintln(
+                "deg=$deg wf=$wf wb=$wb wr=$wr wfb=$wfb wfr=$wfr kf=$kf kfb=$kfb kfr=$kfr s0_wb=$s0_wf s0_wr=$s0_wr s0_kf=$s0_kf s0_kr=$s0_kr c_wb=$c_wb c_wr=$c_wr"
+            )
+            if deg == 82.0 {
+                std.sys.Stdio.eprintln(
+                    "hash82 wf=${px_fnv64(wf_px)} wb=${px_fnv64(wb_px)} wr=${px_fnv64(wr_px)} kf=${px_fnv64(kf_px)}"
+                )
+            }
+            if !(wfb >= 0.98 && wfb <= 1.015) { ok = false }
+            if !(wfr >= 0.70 && wfr <= 1.02) { ok = false }
+            if std.f32.abs(kfb - kf) > 0.015 { ok = false }
+            if std.f32.abs(kfr - kf) > 0.015 { ok = false }
+            if !(s0_wf >= 0.98 && s0_wf <= 1.015) { ok = false }
+            if !(s0_wr >= 0.70 && s0_wr <= 1.02) { ok = false }
+            if std.f32.abs(s0_kr - s0_kf) > 0.015 { ok = false }
+            if !(c_wb <= 1.02 && c_wr <= 1.02) { ok = false }
+        }
+        // Direct-light (NEE) check at 75 deg: finite, non-negative, black matches fuzz-only.
+        let dk_f = slab_dir_px(g, slab, panel, 75.0, Material3D {
+            albedo: k, roughness: 0.5, fuzz_weight: 1.0
+        })?
+        let dk_b = slab_dir_px(g, slab, panel, 75.0, Material3D {
+            albedo: k, roughness: 0.5, fuzz_weight: 1.0, subsurface_radius: r
+        })?
+        let dk_r = slab_dir_px(g, slab, panel, 75.0, Material3D {
+            albedo: k, roughness: 0.5, fuzz_weight: 1.0, subsurface_radius: r, subsurface_random_walk: true
+        })?
+        let dw_b = slab_dir_px(g, slab, panel, 75.0, Material3D {
+            albedo: w, roughness: 0.5, fuzz_weight: 1.0, subsurface_radius: r
+        })?
+        assert fuzz_is_finite_nonneg(dk_b) && fuzz_is_finite_nonneg(dk_r) && fuzz_is_finite_nonneg(dw_b)
+        let mkf = fuzz_mean(dk_f).x
+        let mkb = fuzz_mean(dk_b).x
+        let mkr = fuzz_mean(dk_r).x
+        let mwb = fuzz_mean(dw_b).x
+        std.sys.Stdio.eprintln("nee75 kf=$mkf kfb=$mkb kfr=$mkr wfb=$mwb")
+        if std.f32.abs(mkb - mkf) > 0.02 || std.f32.abs(mkr - mkf) > 0.02 { ok = false }
+        assert ok
+    }
+}
+
+priv fn fuzz_point_probe(g: Geometry3D, panel: MeshId, mat: Material3D, specular_scale: f32) -> V3
+        needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let eye = v3(3.86, 0.0, 1.03)
+    let cam = Camera3D { eye, target: v3(0.0, 0.0, 0.0), focus_distance: eye.length(), fov_y_deg: 1.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(31u64), spp: 16u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+    })
+    s.instance(panel, Transform3D {}.scaled(20.0, 20.0, 1.0), mat)
+    s.point_light(panel, PointLight3D {
+        position: v3(-2.5, 0.0, 0.9), softening2: 0.01, intensity: v3(12.0, 12.0, 12.0), specular_scale
+    })
+    fuzz_mean(trace_size(g, s, 8u32, 8u32)?)
+}
+
+test "bloodshot.gpu: light specular_scale=0 preserves OpenPBR LTC fuzz sheen while suppressing GGX" {
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let pure_fuzz = Material3D {
+            albedo: v3(0.0, 0.0, 0.0), roughness: 0.5, specular_weight: 0.0,
+            fuzz_color: v3(0.8, 0.4, 0.2), fuzz_weight: 1.0, fuzz_roughness: 0.4,
+        }
+        let pf1 = fuzz_point_probe(g, panel, pure_fuzz.clone(), 1.0)?
+        let pf0 = fuzz_point_probe(g, panel, pure_fuzz, 0.0)?
+
+        let bare_ggx = Material3D {
+            albedo: v3(0.0, 0.0, 0.0), roughness: 0.15, specular_weight: 1.0,
+        }
+        let ggx1 = fuzz_point_probe(g, panel, bare_ggx.clone(), 1.0)?
+        let ggx0 = fuzz_point_probe(g, panel, bare_ggx, 0.0)?
+
+        let velvet_spec = Material3D {
+            albedo: v3(0.0, 0.0, 0.0), roughness: 0.15, specular_weight: 1.0,
+            fuzz_color: v3(0.8, 0.4, 0.2), fuzz_weight: 0.8, fuzz_roughness: 0.4,
+        }
+        let velvet_nospec = Material3D { specular_weight: 0.0, ..velvet_spec.clone() }
+        let vs0 = fuzz_point_probe(g, panel, velvet_spec, 0.0)?
+        let vn1 = fuzz_point_probe(g, panel, velvet_nospec, 1.0)?
+
+        let white_velvet = Material3D {
+            albedo: v3(1.0, 1.0, 1.0), roughness: 0.5, specular_weight: 0.0,
+            fuzz_color: v3(1.0, 1.0, 1.0), fuzz_weight: 1.0, fuzz_roughness: 0.5,
+        }
+        let wv1 = fuzz_point_probe(g, panel, white_velvet.clone(), 1.0)?
+        let wv0 = fuzz_point_probe(g, panel, white_velvet, 0.0)?
+
+        std.sys.Stdio.eprintln(
+            "fuzz spec_scale: pf1=${pf1.x} pf0=${pf0.x} ggx1=${ggx1.x} ggx0=${ggx0.x} vs0=${vs0.x} vn1=${vn1.x} wv1=${wv1.x} wv0=${wv0.x}"
+        )
+        assert pf1.x > 0.02 && pf1.x > pf1.z * 2.0
+        assert pf0.sub(pf1).length() < 1.0e-4
+        assert ggx1.x > 0.02 && ggx0.length() < 1.0e-6
+        assert vs0.sub(vn1).length() < 1.0e-3
+        assert wv1.x > 0.05 && wv0.sub(wv1).length() < 1.0e-4
+    }
+}
+
+priv fn fuzz_control_px(g: Geometry3D, s: Scene3D, sz: u32, mode: u32) -> Vec<f32>
+        needs { Host } fails { Error } {
+    let n = sz.to_u64() * sz.to_u64() * 4u64
+    let pixels = std.buf.filled<f32>(n, 0.0)
+    let rgba = std.buf.slice_mut<f32>(mut pixels, 0, n)
+    if Host.pathtrace_control(g.vertices, g.indices, g.spans, g.maps, s.params, sz, sz, mode, mut rgba) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "Scene3D control failed"))
+    }
+    rgba.to_vec()
+}
+
+test "bloodshot.gpu: textureless procedural knit and weave match generic PSO footprint" {
+    provide { Host, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        // Distant grazing view without any texture maps so ray footprint drives
+        // procedural stitch/weave filtering and roughness widening.
+        let cam = Camera3D {
+            eye: v3(0.0, 2.897777, 0.776457),
+            target: v3(0.0, 0.0, 0.0),
+            focus_distance: 3.0,
+            fov_y_deg: 20.0,
+        }
+        let exact = std.os.target_os() == 1u8 || (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") == "cpu"
+        for gr in [Grain3D.Knit, .WeaveTwill] {
+            let s = Scene3D {}
+            s.begin(cam, Trace3D { sample_key: .Some(1047u64), spp: 4u32, bounces: 1u32, firefly_limit: 0.0 })
+            s.instance(panel, Transform3D {}.scaled(4.0, 4.0, 1.0), Material3D {
+                albedo: v3(0.55, 0.12, 0.10), roughness: 0.15, base_ior: 1.5,
+                grain: gr, texture_strength: 1.0, texture_scale: 6400.0,
+            })
+            s.directional(panel, v3(0.0, 2.897777, -0.776457), 0.0, v3(2.0, 2.0, 2.0))
+            let full = fuzz_control_px(g, s, 16u32, 2u32)?
+            let lean = fuzz_control_px(g, s, 16u32, 0u32)?
+            assert full.len() == lean.len() && fuzz_mean(full).x > 0.01
+            let max_d = fuzz_max_diff(full, lean)
+            std.sys.Stdio.eprintln("procedural footprint parity max_diff=$max_d")
+            for i in 0..lean.len() {
+                if exact {
+                    assert full[i].to_bits() == lean[i].to_bits()
+                } else {
+                    let a = full[i]
+                    let b = lean[i]
+                    let tol = 1.0e-6f32 + 1.0e-5f32 * std.num.max<f32>(a.abs(), b.abs())
+                    assert (a - b).abs() <= tol
+                }
+            }
+        }
+    }
+}

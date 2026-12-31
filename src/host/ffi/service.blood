@@ -61,10 +61,14 @@ pub extern service Host {
     fn av_abort(handle: u64) -> u64 = "bloodshot_av_abort"
     fn av_last_error(mut out: [u8]) -> u64 = "bloodshot_av_last_error"
     fn image_open(path: [u8], mut meta: [u64]) -> u64 = "bloodshot_image_open_slice"
+    fn image_open_raw(path: [u8], mut meta: [u64]) -> u64 = "bloodshot_image_open_raw_slice"
     fn image_copy(handle: u64, mut out: [u8]) -> u64 = "bloodshot_image_copy_slice"
     fn image_close(handle: u64) = "bloodshot_image_close"
-    @target(os: "macos")
     fn image_write_png(path: [u8], pixels: [u8], width: u64, height: u64, is_bgra: u32) -> u64 = "bloodshot_image_write_png_slice"
+    fn image_png_queue_open() -> u64 = "bloodshot_image_png_queue_open"
+    fn image_png_queue_submit(handle: u64, tmp_path: [u8], out_path: [u8], pixels: [u8], width: u64, height: u64, is_bgra: u32) -> u64 = "bloodshot_image_png_queue_submit"
+    fn image_png_queue_reap(handle: u64, wait: u32) -> u64 = "bloodshot_image_png_queue_reap"
+    fn image_png_queue_close(handle: u64) = "bloodshot_image_png_queue_close"
     fn linear_probe(path: [u8], mut meta: [u64]) -> u64 = "bloodshot_linear_probe"
     fn linear_open(width: u32, height: u32, num: u32, den: u32, alpha: u32) -> u64 = "bloodshot_linear_open"
     fn linear_optical_glow(
@@ -132,6 +136,7 @@ pub extern service Host {
     fn video_open(path: [u8], mut meta: [u64]) -> u64 = "bloodshot_video_open_slice"
     fn video_frame_bgra(handle: u64, t_ns: u64, mut out: [u8]) -> u64 = "bloodshot_video_frame_bgra_slice"
     fn video_close(handle: u64) = "bloodshot_video_close"
+    fn video_slot_path(slot: u32, mut out: [u8]) -> u64 = "bloodshot_video_slot_path"
     fn video_ordinal(handle: u64, t_ns: u64) -> u64 = "bloodshot_video_ordinal"
     fn video_bind(handle: u64, t_ns: u64, ui_host: u64, target_4x: u64, slot: u64, orientation: u32) -> u64 = "bloodshot_video_bind"
     fn exr_plate_open_seq(kind: u32, frame_origin: i64, count: u64, spec: [u8], layer: [u8]) -> u64 = "bloodshot_exr_plate_open_seq"
@@ -223,15 +228,21 @@ pub extern service Host {
                         w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear"
     fn pathtrace_linear_reveal(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
                                reveal: [f32], w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_reveal"
-    fn pathtrace_linear_spheres(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
-                                spheres: [f32], sphere_ext: [u32], sphere_spans: [u32], sphere_materials: [f32],
-                                w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_spheres"
-    fn pathtrace_linear_mat_ext(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
-                                exts: [u32], ext_of_draw: [u32],
-                                w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_mat_ext"
-    fn pathtrace_linear_mediums(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
-                                exts: [u32], ext_of_draw: [u32], mediums: [u32],
-                                w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_mediums"
+    fn pathtrace_linear_spheres(
+        vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
+        spheres: [f32], sphere_ext: [u32], sphere_spans: [u32], sphere_materials: [f32],
+        w: u32, h: u32, mut rgba: [f32],
+    ) -> u64 = "bloodshot_pathtrace_linear_spheres"
+    fn pathtrace_linear_mat_ext(
+        vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
+        exts: [u32], ext_of_draw: [u32],
+        w: u32, h: u32, mut rgba: [f32],
+    ) -> u64 = "bloodshot_pathtrace_linear_mat_ext"
+    fn pathtrace_linear_mediums(
+        vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
+        exts: [u32], ext_of_draw: [u32], mediums: [u32],
+        w: u32, h: u32, mut rgba: [f32],
+    ) -> u64 = "bloodshot_pathtrace_linear_mediums"
     /// Main-thread secondary mouse event bridge (install, drain, remove).
     fn viewer_mouse(op: u32, mut out: [i32]) -> u32 = "bloodshot_viewer_mouse"
     /// Matched standalone spatial controls for GPU quality and timing measurements.
@@ -298,6 +309,14 @@ pub extern service Host {
         width: u32,
         height: u32,
     ) -> u64 = "bloodshot_canvas_read_bgra"
+    /// Reads the finished float-canvas frame as tightly packed straight-alpha
+    /// sRGB 16-bit RGBA (little-endian `u16` samples, `width * height * 8` bytes).
+    /// Returns 1 on success, 0 when unavailable or on error.
+    fn canvas_read_rgba16(
+        mut out: [u8],
+        width: u32,
+        height: u32,
+    ) -> u64 = "bloodshot_canvas_read_rgba16"
     fn canvas_read_preview(
         mut out: [u8],
         width: u32,
@@ -314,6 +333,8 @@ pub extern service Host {
     fn canvas_4x_open(w_pt: u32, h_pt: u32) -> u64 = "bloodshot_canvas_4x_open"
     fn canvas_4x_close(handle: u64) = "bloodshot_canvas_4x_close"
     fn canvas_4x_font(handle: u64, slot: u32, spec: [u8], weight: u32) -> u64 = "bloodshot_canvas_4x_font"
+    fn font_file_read(path: [u8], mut out: [u8]) -> u64 = "bloodshot_font_file_read"
+    fn font_stage_write(name: [u8], data: [u8], mut out_path: [u8]) -> u64 = "bloodshot_font_stage_write"
     fn canvas_4x_image(handle: u64, slot: u32, rgba: [u8], w: u32, h: u32) -> u64 = "bloodshot_canvas_4x_image"
     fn canvas_4x_png(handle: u64, path: [u8]) -> u64 = "bloodshot_canvas_4x_png"
     fn canvas_4x_flush(
@@ -337,6 +358,8 @@ pub extern service Host {
     fn project_icc_709(mut out: [u8]) -> i64 = "bloodshot_project_icc_709"
     fn project_bgra_jpeg(bgra: [u8], width: u32, height: u32, quality: f64, mut out: [u8]) -> i64 = "bloodshot_project_bgra_jpeg"
     fn project_nlink(path: [u8]) -> i64 = "bloodshot_project_nlink"
+    @target(os: "linux")
+    fn text_bidi_runs(utf8: [u8], size_milli: u32, face: u32, flags: u32, scale: f32, mut spans: [u32], mut xy: [f32], mut out: [u8]) -> u64 = "bloodshot_text_bidi_runs"
     @target(os: "windows")
     fn project_disk_free(path: [u8]) -> i64 = "bloodshot_project_disk_free"
     fn project_dir_open(parent_fd: i32, path: [u8]) -> i64 = "bloodshot_project_dir_open"
@@ -402,4 +425,53 @@ pub fn c_last_error_str(src: HostErrorChannel) -> str needs { Host } {
 pub fn host_err_text(src: HostErrorChannel, what: str) -> str needs { Host } {
     let detail = c_last_error_str(src)
     if detail.len == 0 { what.clone() } else { "$what: $detail" }
+}
+
+priv fn write_staged_font(data: [u8]) -> str needs { Host } {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let digest = std.enc.hex_32(h.finish())
+    let ext = if font_collection_is_otto(data) { "otf" } else { "ttf" }
+    let name = "$digest.$ext"
+    let out_buf = std.buf.filled<u8>(4096, 0u8)
+    let out_sl = std.buf.slice_mut<u8>(mut out_buf, 0, 4096)
+    let n = Host.font_stage_write(name, data, mut out_sl)
+    if n == 0 || n > 4096 { return "" }
+    std.text.from_utf8_lossy(std.buf.slice<u8>(out_buf, 0, n))
+}
+
+/// Resolves a `path#PostScriptName` spec to an absolute standalone single-face file
+/// path inside a private per-process directory so `pkg/ui` loads the exact verified
+/// bytes instead of matching family names or an installed namesake (and so Windows
+/// `IDWriteFactory::CreateFontFileReference` always receives an absolute path without
+/// TOCTOU). Standalone `.ttf`/`.otf` files are verified and staged without copying;
+/// `.ttc`/`.otc` collections have the unique matching face extracted first. Returns
+/// `""` on any invalid spec, unreadable file, or missing/ambiguous face.
+priv fn stage_scene_font_path(spec: str, slot: u8) -> str needs { Host } {
+    if slot < ui.FACE_USER { return "" }
+    let .Some((path, ps)) = font_collection_split(spec) else { return "" }
+    let probe = std.buf.filled<u8>(1, 0u8)
+    let probe_sl = std.buf.slice_mut<u8>(mut probe, 0, 1)
+    let sz = Host.font_file_read(path, mut probe_sl)
+    if sz < 12 || sz > TTC_MAX_EXTRACT_BYTES { return "" }
+    let raw_buf = std.buf.filled<u8>(sz, 0u8)
+    let raw_sl = std.buf.slice_mut<u8>(mut raw_buf, 0, sz)
+    if Host.font_file_read(path, mut raw_sl) != sz { return "" }
+    let raw = std.buf.slice<u8>(raw_buf, 0, sz)
+    if !font_collection_is_ttcf(raw) {
+        let ok = try {
+            let names = ttc_list_faces(raw)?
+            names.len() == 1 && names[0] == ps
+        } catch {
+            Error { .. } => false
+        }
+        if !ok { return "" }
+        return write_staged_font(raw)
+    }
+    let extracted: Vec<u8> = try {
+        ttc_extract_face_by_psname(raw, ps)?
+    } catch {
+        Error { .. } => return ""
+    }
+    write_staged_font(extracted.view_of())
 }

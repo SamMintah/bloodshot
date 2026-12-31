@@ -25,16 +25,16 @@ pub enum SurfaceMode {
 /// One SI-unit liquid particle (Y-up metres, m/s, radius in metres).
 @derive(Copy)
 pub struct LiquidParticle {
-    pub pos: V3
-    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub position: V3
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     pub radius: f32
 }
 
 /// An isolated particle routed out of the triangle mesh for analytic rendering.
 @derive(Copy)
 pub struct LiquidDroplet {
-    pub pos: V3
-    pub vel: V3
+    pub position: V3
+    pub velocity: V3
     pub radius: f32
 }
 
@@ -80,7 +80,33 @@ pub fn LiquidSurface.to_sphere_cloud(s: LiquidSurface) -> SphereCloud3D {
     let cloud = SphereCloud3D {}
     cloud.data.reserve(s.droplets.len() * 4)
     for d in s.droplets {
-        cloud.push(d.pos, d.radius)
+        cloud.push(d.position, d.radius)
+    }
+    cloud
+}
+
+/// Pack routed isolated droplets into a motion-blurred analytic `SphereCloud3D`.
+///
+/// `shutter_s` scales each droplet's velocity into the full-shutter displacement
+/// `velocity * shutter_s` (pass `0.0` for sharp stills). Negative or non-finite
+/// `shutter_s` clamps to `0.0`, and non-finite velocities or overflowing
+/// displacements are zeroed so valid droplets remain static spheres.
+pub fn LiquidSurface.to_sphere_cloud_shutter(s: LiquidSurface, shutter_s: f32) -> SphereCloud3D {
+    let sh = if std.f32.is_finite(shutter_s) && shutter_s > 0.0 { shutter_s } else { 0.0 }
+    let cloud = SphereCloud3D {}
+    cloud.data.reserve(s.droplets.len() * 4)
+    for d in s.droplets {
+        let disp = if sh > 0.0 { d.velocity.mul(sh) } else { v3(0.0, 0.0, 0.0) }
+        let vel = if std.f32.is_finite(disp.x) && std.f32.is_finite(disp.y) && std.f32.is_finite(disp.z) {
+            disp
+        } else {
+            v3(0.0, 0.0, 0.0)
+        }
+        cloud.push_droplet(Droplet {
+            position: d.position,
+            radius: d.radius,
+            velocity: vel,
+        })
     }
     cloud
 }
@@ -92,6 +118,7 @@ priv struct LiquidField {
     priv smooth_radius: f32
     priv kernels: Vec<AnisoKernel>
     priv hash: ParticleHash
+    priv grid: AnisoCellGrid = AnisoCellGrid {}
 }
 
 impl SdfField for LiquidField {
@@ -103,11 +130,56 @@ impl SdfField for LiquidField {
     }
 }
 
+@overflow(wrap)
 priv fn LiquidField.eval_aniso(f: LiquidField, p: V3) -> f32 {
+    let base = particle_hash_cell(f.hash, p)
+    if f.grid.dense {
+        let (gx, gy, gz) = (f.grid.gx, f.grid.gy, f.grid.gz)
+        let (gxi, gyi, gzi) = (gx.to_i64(), gy.to_i64(), gz.to_i64())
+        let (rx0, ry0, rz0) = (base.x - f.grid.min_x - 1, base.y - f.grid.min_y - 1, base.z - f.grid.min_z - 1)
+        let (rx1, ry1, rz1) = (rx0 + 2, ry0 + 2, rz0 + 2)
+        if rx1 < 0 || rx0 >= gxi || ry1 < 0 || ry0 >= gyi || rz1 < 0 || rz0 >= gzi {
+            return f.iso
+        }
+        let x0 = (if rx0 < 0 { 0i64 } else { rx0 }).to_u64()
+        let x1 = (if rx1 >= gxi { gxi - 1 } else { rx1 }).to_u64()
+        let y0 = (if ry0 < 0 { 0i64 } else { ry0 }).to_u64()
+        let y1 = (if ry1 >= gyi { gyi - 1 } else { ry1 }).to_u64()
+        let z0 = (if rz0 < 0 { 0i64 } else { rz0 }).to_u64()
+        let z1 = (if rz1 >= gzi { gzi - 1 } else { rz1 }).to_u64()
+        let (starts, bounds, mats) = (f.grid.starts.view_of(), f.grid.bounds.view_of(), f.grid.mats.view_of())
+        let gxy = gx * gy
+        let (px, py, pz) = (p.x, p.y, p.z)
+        let sum: f64 = 0.0
+        for cz in z0..=z1 {
+            let z_off = cz * gxy
+            for cy in y0..=y1 {
+                let row = z_off + cy * gx
+                let lo = starts[row + x0].to_u64()
+                let hi = starts[row + x1 + 1].to_u64()
+                let bs = bounds[lo..hi]
+                let ms = mats[lo..hi]
+                for j in 0..bs.len {
+                    let b = bs[j]
+                    let (dx, dy, dz) = (px - b.cx, py - b.cy, pz - b.cz)
+                    if dx * dx + dy * dy + dz * dz >= b.r2_max { continue }
+                    let m = ms[j]
+                    let qx = m.g00 * dx + m.g01 * dy + m.g02 * dz
+                    let qy = m.g01 * dx + m.g11 * dy + m.g12 * dz
+                    let qz = m.g02 * dx + m.g12 * dy + m.g22 * dz
+                    let q2 = qx * qx + qy * qy + qz * qz
+                    if q2 < 1.0 {
+                        let u = (1.0 - q2).to_f64()
+                        sum += m.weight.to_f64() * u * u * u
+                    }
+                }
+            }
+        }
+        return (f.iso.to_f64() - sum).to_f32()
+    }
     let np = f.kernels.len()
     let sentinel = np.to_u32()
     let mask = f.hash.buckets.len() - 1
-    let base = particle_hash_cell(f.hash, p)
     let sum: f64 = 0.0
     for dz in -1i64..=1i64 {
         let cz = base.z + dz
@@ -225,8 +297,8 @@ priv fn validate_surface_inputs(particles: [LiquidParticle], o: LiquidSurfaceOpt
         fail err(ErrorKind.Verify, "surface_liquid: particle count exceeds u32 capacity")
     }
     for p in particles {
-        if !std.f32.is_finite(p.pos.x) || !std.f32.is_finite(p.pos.y) || !std.f32.is_finite(p.pos.z)
-            || !std.f32.is_finite(p.vel.x) || !std.f32.is_finite(p.vel.y) || !std.f32.is_finite(p.vel.z)
+        if !std.f32.is_finite(p.position.x) || !std.f32.is_finite(p.position.y) || !std.f32.is_finite(p.position.z)
+            || !std.f32.is_finite(p.velocity.x) || !std.f32.is_finite(p.velocity.y) || !std.f32.is_finite(p.velocity.z)
             || !std.f32.is_finite(p.radius) || p.radius <= 0.0 {
             fail err(ErrorKind.Verify, "surface_liquid: particle pos/vel must be finite and radius > 0")
         }
@@ -345,7 +417,7 @@ priv fn prepare_surface(
     // Classify directly in f64-indexed world space so a distant droplet never
     // strips precision from a fine-scale bulk.
     let world_pos = Vec.with_capacity<V3>(n)
-    for p in particles { world_pos.push(p.pos) }
+    for p in particles { world_pos.push(p.position) }
     let h2 = o.smooth_radius.to_f64() * o.smooth_radius.to_f64()
     let classify_hash = build_particle_hash(world_pos.view_of(), o.smooth_radius)
 
@@ -362,8 +434,8 @@ priv fn prepare_surface(
         } else {
             let p = particles[i]
             droplets.push(LiquidDroplet {
-                pos: p.pos,
-                vel: p.vel,
+                position: p.position,
+                velocity: p.velocity,
                 radius: p.radius * o.droplet_radius_scale,
             })
         }
@@ -397,9 +469,9 @@ priv fn prepare_surface(
 
     // Re-anchor to the coherent bounding-box minimum so distant droplets never
     // degrade local precision or enlarge the sparse brick grid.
-    let origin = particles[coh_idx[0]].pos
+    let origin = particles[coh_idx[0]].position
     for k in 1..coh_idx.len() {
-        origin = origin.min(particles[coh_idx[k]].pos)
+        origin = origin.min(particles[coh_idx[k]].position)
     }
     let nc = coh_idx.len()
     let coh_pos = Vec.with_capacity<V3>(nc)
@@ -407,13 +479,14 @@ priv fn prepare_surface(
     let coh_rad = Vec.with_capacity<f32>(nc)
     for idx in coh_idx {
         let p = particles[idx]
-        coh_pos.push(v3((p.pos.x.to_f64() - origin.x.to_f64()).to_f32(), (p.pos.y.to_f64() - origin.y.to_f64()).to_f32(), (p.pos.z.to_f64() - origin.z.to_f64()).to_f32()))
-        coh_vel.push(p.vel)
+        coh_pos.push(v3((p.position.x.to_f64() - origin.x.to_f64()).to_f32(), (p.position.y.to_f64() - origin.y.to_f64()).to_f32(), (p.position.z.to_f64() - origin.z.to_f64()).to_f32()))
+        coh_vel.push(p.velocity)
         coh_rad.push(p.radius)
     }
 
     let kernels = Vec.with_capacity<AnisoKernel>(nc)
     let centers = Vec.with_capacity<V3>(nc)
+    let r_maxs = Vec.with_capacity<f32>(if o.mode == .Anisotropic { nc } else { 0 })
     let eval_radius = o.smooth_radius
     if o.mode == .Anisotropic {
         let coh_hash = build_particle_hash(coh_pos.view_of(), o.smooth_radius)
@@ -422,6 +495,7 @@ priv fn prepare_surface(
             let (ker, r_max) = build_aniso_kernel(i, coh_pos.view_of(), coh_rad.view_of(), coh_hash, o)
             centers.push(ker.center)
             kernels.push(ker)
+            r_maxs.push(r_max)
             if r_max > eval_radius { eval_radius = r_max }
         }
         if eval_radius <= 0.0 { eval_radius = o.smooth_radius }
@@ -440,12 +514,18 @@ priv fn prepare_surface(
 
     let plan = plan_active_bricks(kernels.view_of(), o)?
     let eval_hash = build_particle_hash(centers.view_of(), eval_radius)
+    let eval_grid = if o.mode == .Anisotropic {
+        build_aniso_cell_grid(kernels.view_of(), r_maxs.view_of(), eval_hash)
+    } else {
+        AnisoCellGrid {}
+    }
     let field = LiquidField {
         mode: o.mode,
         iso: o.iso_level,
         smooth_radius: o.smooth_radius,
         kernels,
         hash: eval_hash,
+        grid: eval_grid,
     }
     .Some(PreparedSurface {
         origin, field, plan, centers, velocities: coh_vel, eval_radius, droplets,
@@ -461,7 +541,11 @@ priv fn finalize_surface(
     if o.smooth_iters > 0u32 {
         taubin_smooth(mut mesh, o.smooth_iters, o.taubin_lambda, o.taubin_mu)
     }
-    recompute_gradient_normals(mut mesh, prep.field, o.voxel_size)
+    if prep.field.mode == .Anisotropic && prep.field.grid.dense {
+        recompute_aniso_gradient_normals(mut mesh, prep.field, o.voxel_size)
+    } else {
+        recompute_gradient_normals(mut mesh, prep.field, o.voxel_size)
+    }
     let velocities = interpolate_vertex_velocities(
         mesh.positions.view_of(),
         prep.centers.view_of(),

@@ -30,7 +30,15 @@
 #include <wchar.h>
 
 #include "media_shared.h"
+#include "png_check.h"
+#include "png_exif.h"
+#include "jpeg_check.h"
+#include "gif_check.h"
+#include "tiff_check.h"
 #include "../linux/linear_seq.h"
+#include "../mac/err_shared.h"
+#include "../mac/linear_exr.h"
+#include "../gpu/color_transfer_abi.h"
 
 _Thread_local BsMediaErrorSlot bs_media_error_slot;
 
@@ -48,6 +56,9 @@ static const GUID bs_iid_wic_factory = {
 static const GUID bs_wic_fmt_rgba = {
     0xF5C7AD2Du, 0x6A8Du, 0x43DDu,
     {0xA7, 0xA8, 0xA2, 0x99, 0x35, 0x26, 0x1A, 0xE9}};
+static const GUID bs_wic_fmt_rgba64 = {
+    0x6FDDC324u, 0x4E03u, 0x4BFEu,
+    {0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x16}};
 
 static _Thread_local struct {
   uint8_t *data;
@@ -73,66 +84,6 @@ static uint64_t store(uint8_t *pixels, uint32_t w, uint32_t h, uint64_t *meta) {
   }
   free(pixels);
   return bs_media_error("image slot limit");
-}
-
-// ── PNG eXIf orientation (1..8), as libexif reports it to the Linux host ──────────────────
-static uint32_t bs_be32(const uint8_t *p) {
-  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) |
-         p[3];
-}
-static uint16_t bs_tiff16(const uint8_t *p, bool le) {
-  return le ? (uint16_t)(p[0] | (p[1] << 8)) : (uint16_t)((p[0] << 8) | p[1]);
-}
-static uint32_t bs_tiff32(const uint8_t *p, bool le) {
-  return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-               ((uint32_t)p[3] << 24))
-            : bs_be32(p);
-}
-static unsigned bs_tiff_orientation(const uint8_t *t, size_t n) {
-  if (n < 8) return 0;
-  bool le;
-  if (t[0] == 'I' && t[1] == 'I')
-    le = true;
-  else if (t[0] == 'M' && t[1] == 'M')
-    le = false;
-  else
-    return 0;
-  if (bs_tiff16(t + 2, le) != 42u) return 0;
-  uint32_t ifd = bs_tiff32(t + 4, le);
-  if ((size_t)ifd > n || n - (size_t)ifd < 2u) return 0;
-  uint16_t count = bs_tiff16(t + ifd, le);
-  size_t at = (size_t)ifd + 2u;
-  for (uint16_t i = 0; i < count && at + 12u <= n; i++, at += 12u) {
-    uint16_t tag = bs_tiff16(t + at, le);
-    if (tag != 0x0112u) continue;
-    uint16_t type = bs_tiff16(t + at + 2u, le);
-    uint32_t num = bs_tiff32(t + at + 4u, le);
-    if (type != 3u || num != 1u) return 0;
-    uint16_t v = bs_tiff16(t + at + 8u, le);
-    return (v >= 1u && v <= 8u) ? v : 0u;
-  }
-  return 0;
-}
-static bool bs_is_png(const uint8_t *d, size_t n) {
-  static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-  return n >= 8 && !memcmp(d, sig, 8);
-}
-static unsigned bs_png_orientation(const uint8_t *d, size_t n) {
-  if (n < 20) return 0; // truncated header, as libpng rejects
-  unsigned result = 1;
-  for (size_t pos = 8; pos + 12 <= n;) {
-    uint32_t len = bs_be32(d + pos);
-    if (len > n - pos - 12u) return 0;
-    const uint8_t *tag = d + pos + 4;
-    if (!memcmp(tag, "eXIf", 4) && len <= 65535u) {
-      unsigned o = bs_tiff_orientation(tag + 4, len);
-      result = o ? o : 1;
-    } else if (!memcmp(tag, "IEND", 4)) {
-      return len ? 0 : result;
-    }
-    pos += 12u + len;
-  }
-  return 0; // no IEND: a truncated PNG, never a silent upright decode
 }
 
 // ── WIC ───────────────────────────────────────────────────────────────────────────────────
@@ -234,8 +185,8 @@ static WICBitmapTransformOptions bs_exif_transform(unsigned turn) {
 }
 
 static uint8_t *bs_wic_pixels(IWICImagingFactory *f, uint8_t *data, size_t size,
-                              unsigned png_turn, uint32_t *out_w,
-                              uint32_t *out_h) {
+                              unsigned png_turn, const GUID *fmt, uint32_t bpp,
+                              uint32_t *out_w, uint32_t *out_h) {
   IWICStream *stream = NULL;
   IWICBitmapDecoder *decoder = NULL;
   IWICBitmapFrameDecode *frame = NULL;
@@ -261,7 +212,7 @@ static uint8_t *bs_wic_pixels(IWICImagingFactory *f, uint8_t *data, size_t size,
   if (FAILED(f->lpVtbl->CreateFormatConverter(f, &conv)) || !conv)
     goto done;
   if (FAILED(conv->lpVtbl->Initialize(conv, (IWICBitmapSource *)frame,
-                                      &bs_wic_fmt_rgba,
+                                      fmt,
                                       WICBitmapDitherTypeNone, NULL, 0.0,
                                       WICBitmapPaletteTypeCustom)))
     goto done;
@@ -275,9 +226,9 @@ static uint8_t *bs_wic_pixels(IWICImagingFactory *f, uint8_t *data, size_t size,
         (uint64_t)w * h > BS_IMAGE_MAX_PIXELS)
       goto done;
   }
-  pixels = malloc(4ull * w * h);
+  pixels = malloc((uint64_t)bpp * w * h);
   if (!pixels) goto done;
-  if (FAILED(src->lpVtbl->CopyPixels(src, NULL, 4u * w, 4u * w * h, pixels))) {
+  if (FAILED(src->lpVtbl->CopyPixels(src, NULL, bpp * w, bpp * w * h, pixels))) {
     free(pixels);
     pixels = NULL;
     goto done;
@@ -312,10 +263,23 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   unsigned png_turn = 0;
   if (bs_is_png(file, size)) {
     png_turn = bs_png_orientation(file, size);
-    if (!png_turn || png_turn > 8) {
+    if (!png_turn || png_turn > 8 ||
+        !bs_png_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
       free(file);
       return bs_media_error("invalid, truncated or oversized PNG");
     }
+  } else if (bs_is_jpeg(file, size) &&
+             !bs_jpeg_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+    free(file);
+    return bs_media_error("invalid, truncated or oversized JPEG");
+  } else if (bs_is_gif(file, size) &&
+             !bs_gif_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+    free(file);
+    return bs_media_error("invalid, truncated or oversized GIF");
+  } else if (bs_is_tiff(file, size) &&
+             !bs_tiff_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+    free(file);
+    return bs_media_error("invalid, truncated or oversized TIFF");
   }
   IWICImagingFactory *f = bs_wic();
   if (!f) {
@@ -323,10 +287,81 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
     return bs_media_error("cannot start the Windows Imaging Component");
   }
   uint32_t w = 0, h = 0;
-  uint8_t *pixels = bs_wic_pixels(f, file, size, png_turn, &w, &h);
+  uint8_t *pixels = bs_wic_pixels(f, file, size, png_turn, &bs_wic_fmt_rgba, 4u, &w, &h);
   free(file);
   if (!pixels) return bs_media_error("invalid, truncated or oversized image");
   return store(pixels, w, h, meta);
+}
+
+// WIC's IWICFormatConverter does not run IWICColorTransform, so samples are already raw.
+uint64_t bloodshot_image_open_raw_slice(const uint8_t *path, uint64_t len,
+                                        uint64_t *meta, uint64_t cap) {
+  return bloodshot_image_open_slice(path, len, meta, cap);
+}
+
+// Decode a PNG (8- or 16-bit, preserving alpha) or JPEG into associated
+// linear-sRGB RGBA16F with EXIF orientation applied. Caller frees *out_px.
+bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
+                                    uint32_t *out_w, uint32_t *out_h,
+                                    char *err, size_t cap) {
+  if (!path || !out_px || !out_w || !out_h) {
+    bs_err_set(err, cap, "invalid image decode arguments");
+    return false;
+  }
+  wchar_t wpath[BS_MEDIA_WIDE_MAX];
+  if (!bs_media_path_wide(path, wpath)) {
+    bs_err_set(err, cap, "invalid UTF-8 image path");
+    return false;
+  }
+  uint8_t *file = NULL;
+  size_t size = 0;
+  if (!bs_read_file(wpath, &file, &size)) {
+    bs_err_set(err, cap, "expected a regular image up to 128 MiB");
+    return false;
+  }
+  float exponent = 0.0f;
+  unsigned png_turn = 0;
+  if (bs_is_png(file, size)) {
+    png_turn = bs_png_orientation(file, size);
+    if (!png_turn || png_turn > 8 ||
+        !bs_png_valid(file, size, 16384u, BS_IMAGE_MAX_PIXELS)) {
+      free(file);
+      bs_err_set(err, cap, "invalid, truncated or oversized PNG");
+      return false;
+    }
+    exponent = bs_png_inverse_gamma(file, size);
+  } else if (!bs_is_jpeg(file, size) ||
+             !bs_jpeg_valid(file, size, 16384u, BS_IMAGE_MAX_PIXELS)) {
+    free(file);
+    bs_err_set(err, cap, "invalid, truncated or unsupported PNG or JPEG frame");
+    return false;
+  }
+  IWICImagingFactory *f = bs_wic();
+  uint32_t w = 0, h = 0;
+  uint8_t *raw = f ? bs_wic_pixels(f, file, size, png_turn, &bs_wic_fmt_rgba64, 8u, &w, &h) : NULL;
+  free(file);
+  if (!raw) {
+    bs_err_set(err, cap, f ? "invalid, truncated or oversized PNG or JPEG"
+                           : "cannot start the Windows Imaging Component");
+    return false;
+  }
+  const size_t n = (size_t)w * h;
+  BsHalf *out = malloc(n * 4u * sizeof(BsHalf));
+  if (!out) { free(raw); bs_err_set(err, cap, "out of memory"); return false; }
+  const uint16_t *src = (const uint16_t *)raw;
+  for (size_t i = 0; i < n; i++) {
+    const float a = (float)src[i * 4u + 3u] * (1.0f / 65535.0f);
+    for (unsigned c = 0; c < 3; c++) {
+      const float v = (float)src[i * 4u + c] / 65535.0f;
+      out[i * 4u + c] = bs_half_from_float((exponent ? powf(v, exponent) : bs_srgb_to_lin(v)) * a);
+    }
+    out[i * 4u + 3u] = bs_half_from_float(a);
+  }
+  free(raw);
+  *out_px = out;
+  *out_w = w;
+  *out_h = h;
+  return true;
 }
 
 // ── SF Symbol stand-ins from the native icon fonts ────────────────────────────────────────
@@ -643,6 +678,36 @@ void bloodshot_image_close(uint64_t id) {
     images[i].data = NULL;
     images[i].id = 0;
   }
+}
+
+#include "png_write.h"
+
+// Writes premultiplied BGRA8 (is_bgra == 1, unpremultiplied in linear light) or
+// straight-alpha RGBA8 (is_bgra == 0) directly as a straight-alpha sRGB PNG,
+// bypassing pkg/ui's D3D12 screenshot writer (which omits unpremultiplication).
+// Returns 1 on success, 0 on invalid input or write failure.
+uint64_t bloodshot_image_write_png_slice(
+    const uint8_t *path_ptr, uint64_t path_len,
+    const uint8_t *px_ptr, uint64_t px_len,
+    uint64_t width, uint64_t height,
+    uint32_t is_bgra) {
+  if (!path_ptr || !path_len || path_len >= BS_MEDIA_PATH_MAX ||
+      memchr(path_ptr, 0, (size_t)path_len))
+    return 0;
+  if (!px_ptr || !width || !height || width > 0x7FFFFFFFu ||
+      height > 0x7FFFFFFFu || is_bgra > 1u)
+    return 0;
+  if (width > (uint64_t)(SIZE_MAX / 4u) ||
+      height > (uint64_t)(SIZE_MAX / (size_t)(width * 4u)) ||
+      px_len < width * height * 4u)
+    return 0;
+  char utf8[BS_MEDIA_PATH_MAX];
+  memcpy(utf8, path_ptr, (size_t)path_len);
+  utf8[path_len] = '\0';
+  return win_png_pixels(utf8, px_ptr, (uint32_t)width, (uint32_t)height,
+                        is_bgra != 0u)
+             ? 1u
+             : 0u;
 }
 
 uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_t *bgra,

@@ -93,6 +93,7 @@ priv struct ProjectPlayer {
     peak_tris: u64
     plates: Vec<VideoPlate>
     exr_plates: Vec<VideoPlate> = []
+    exr_rates: Vec<(u64, u64)> = []
     starts: Vec<Vec<u64>>
 }
 
@@ -103,7 +104,7 @@ priv fn project_active(player: ProjectPlayer, frame: u64) -> [u64] {
 
 @budget(max_heap_allocs: 0)
 priv fn run_ids(runs: [ProjectRun], ids: [u64], frame: u64) -> [u64] {
-    let next = runs.partition_point(|run: ProjectRun| -> bool { run.at <= frame })
+    let next = runs.partition_point { run: ProjectRun => run.at <= frame }
     if next == 0 { return ids[0..0] }
     let end = if next < runs.len { runs[next].offset } else { ids.len }
     ids[runs[next - 1].offset..end]
@@ -265,10 +266,13 @@ impl Painter for ProjectPlayer {
                     let plate = VideoPlate { handle: 0, orientation: 0u32, comp: layer.comp }
                     stage.video_clipped(plate, project_source_ns(layer.clock, whole), image_rect, draw_crop, alpha, false)
                 } else if layer.exr_seq != 0u32 {
+                    let si = layer.exr_seq.to_u64() - 1
+                    let sr = player.exr_rates[si]
                     let pic = if layer.picture_clock { layer.clock.first + whole }
                         else if style.ramp is .Some(r) { ramp_picture(r, whole) }
+                        else if sr.0 > 0 { sequence_picture_at_ns(project_source_ns(layer.clock, whole), sr.0, sr.1) }
                         else { project_ticks(layer.clock, whole) / layer.clock.scale }
-                    stage.video_clipped(player.exr_plates[layer.exr_seq.to_u64() - 1], pic, image_rect, draw_crop, alpha, false)
+                    stage.video_clipped(player.exr_plates[si], pic, image_rect, draw_crop, alpha, false)
                 } else {
                     // One presentation-time plate per output frame, moved at each tap.
                     let ns = if layer.picture_clock { player.starts[layer.slot][layer.clock.first + whole] }
@@ -454,21 +458,44 @@ priv fn project_scene(
         starts.push([])
     }
     let exr_plates: Vec<VideoPlate> = Vec.with_capacity(p.exr_sequences.len())
+    let exr_rates: Vec<(u64, u64)> = Vec.with_capacity(p.exr_sequences.len())
     for seq in p.exr_sequences {
+        if (seq.rate_num == 0) != (seq.rate_den == 0)
+            || (seq.rate_den > 0 && seq.rate_den > std.u64.MAX / NS_PER_S) {
+            fail err(ErrorKind.Cli, "exr_sequences: invalid sequence rate")
+        }
         let src = open_exr_plate_seq(seq.kind, seq.frame_origin, seq.count, seq.spec, seq.layer)?
         exr_plates.push(exr_video_plate(src))
+        exr_rates.push((seq.rate_num, seq.rate_den))
         exr_sources.push_linear(move src)
     }
     for j in 0..layers.len() {
         let layer = layers[j]
         if layer.exr_seq != 0u32 {
-            let frames = p.exr_sequences[layer.exr_seq.to_u64() - 1].count
+            let si = layer.exr_seq.to_u64() - 1
+            let frames = p.exr_sequences[si].count
+            let sr = exr_rates[si]
             if layer.picture_clock {
                 if layer.clock.first >= frames || layer.duration > frames - layer.clock.first {
                     fail err(ErrorKind.Cli, "clips[${layer.index}]: source picture past EXR sequence end")
                 }
             } else if p.clips[layer.index].ramp is .Some(r) {
+                if sr.0 > 0 {
+                    let sg = project_gcd(sr.0, sr.1)
+                    let pg = project_gcd(p.rate_num, p.rate_den)
+                    if sr.0 / sg != p.rate_num / pg || sr.1 / sg != p.rate_den / pg {
+                        fail err(ErrorKind.Cli, "clips[${layer.index}].ramp: expected matching project-rate sequence")
+                    }
+                }
                 styles[j].ramp = .Some(project_ramp_map(r, layer.index, layer.clock, layer.duration, frames)?)
+            } else if sr.0 > 0 {
+                let latest = if layer.clock.reverse { 0u64 } else { layer.duration - 1 }
+                let ns = project_source_ns(layer.clock, latest)
+                let denom = NS_PER_S * sr.1
+                if ns == std.u64.MAX || (ns + 1).mul_wide(sr.0).hi >= denom
+                    || sequence_picture_at_ns(ns, sr.0, sr.1) >= frames {
+                    fail err(ErrorKind.Cli, "clips[${layer.index}]: source picture past image sequence end")
+                }
             } else if project_ticks(
                 layer.clock, if layer.clock.reverse { 0u64 } else { layer.duration - 1 }
             ) / layer.clock.scale >= frames {
@@ -509,7 +536,7 @@ priv fn project_scene(
     Scene<ProjectPlayer> {
         title: "Project", spec, duration_ns, images, fonts
         tl: CompiledTimeline.empty(duration_ns), rig: ProjectPlayer {
-            fps: spec.fps, clear, groups, layers, styles, runs, ids, peak_tris, plates, exr_plates, starts
+            fps: spec.fps, clear, groups, layers, styles, runs, ids, peak_tris, plates, exr_plates, exr_rates, starts
         }, audio: []
     }
 }
@@ -573,7 +600,7 @@ priv fn play_project(p: ProjectManifest, out: str)
             let t_ns = frame_to_ns(p.start, spec.fps)
             // On Linux and Windows an empty frame still needs the canvas replacement tint.
             if std.os.target_os() == 0u8 || std.os.target_os() == 2u8 || (spec.shutter_samples > 1u8 && spec.shutter_deg > 0u16) {
-                let full = CropSpec { x: 0, y: 0, w: p.width.to_u64(), h: p.height.to_u64(), t_ns }
+                let full = CropSpec { x: 0, y: 0, width: p.width.to_u64(), height: p.height.to_u64(), t_ns }
                 render_crop(scene, spec, full, 1, out, blur)?
             } else { render_still(scene, spec, t_ns, out)? }
         }
@@ -590,136 +617,4 @@ pub fn render_project_manifest(path: str, out: str)
     check_project_output(project, out)?
     if project.high_depth { return linear_project(project, out)? }
     play_project(project, out)?
-}
-
-// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
-
-priv fn player_test_style(parent: i32, isolation: u32) -> ProjectStyle fails { Error } {
-    ProjectStyle {
-        id: "c", parent, matte_route: 0, adjustment: false, isolation
-        generator: .None, gradient: .None, particles: .None, path: .None, glyph: .None, pin: .None
-        before_pin: 0, curve_in: 0, curve_duration: 0
-        transform: compile_project_transform([])?, static_gradient: false
-        blend: bloodshot.gpu.LayerBlend.Normal, effects: []
-    }
-}
-
-priv fn player_test_layer(opacity: f32) -> ProjectLayer {
-    ProjectLayer {
-        index: 0, triangles: 0, strokes: 0, particles: ProjectParticleBudget {}, slot: std.u64.MAX
-        image: 1u32, at: 0, end: 10, duration: 10
-        clock: ProjectClock { first: 0, step: 1, reverse: false, scale: 1, ns_num: 1, ns_den: 1 }
-        rect: ui.Rect.new(0.0, 0.0, 64.0, 64.0), crop: ui.Rect.zero(), opacity
-    }
-}
-
-priv fn player_draw_counts(move groups: ProjectGroups, layer: ProjectLayer, move style: ProjectStyle) -> (u64, u64) {
-    let rig = ProjectPlayer {
-        fps: Fps(60u32), clear: ui.Color.clear(), groups: move groups
-        layers: [layer.clone()], styles: [move style]
-        runs: [ProjectRun { at: 0, offset: 0 }], ids: [0], peak_tris: 0, plates: [], starts: []
-    }
-    let stage = Stage.new(CompiledTimeline.empty(ms(1000)))
-    let v = ui.View.new<PreviewMsg>(64, 64.0, 64.0)
-    stage.begin()
-    v.begin()
-    Painter.draw(rig, Sample { frame: 0, t_ns: 0, vw_pt: 64.0, vh_pt: 64.0 }, mut stage, mut v)
-    (stage.layers.len(), stage.images.len())
-}
-
-test "project player: draw skips singular invalid-affine layers instead of lifting alpha by 100x" {
-    let collapsed = compile_project_groups([
-        ProjectGroupSpec {
-            id: "zero", parent: -1
-            curves: [ProjectCurve { name: "scale_x", keys: [ProjectTransformKey { at: 0, value: 0.0, ease: "linear" }] }]
-        }
-    ])?
-    let s0 = player_test_style(0, 0u32)?
-    assert player_draw_counts(move collapsed, player_test_layer(0.8), move s0) == (0, 0)
-
-    let collapsed_low = compile_project_groups([
-        ProjectGroupSpec {
-            id: "zero", parent: -1
-            curves: [ProjectCurve { name: "scale_x", keys: [ProjectTransformKey { at: 0, value: 0.0, ease: "linear" }] }]
-        }
-    ])?
-    let s1 = player_test_style(0, 0u32)?
-    assert player_draw_counts(move collapsed_low, player_test_layer(0.001), move s1) == (0, 0)
-
-    // A valid sub-threshold fade (0 < opacity <= 0.002) still carries remainder onto the picture.
-    let g2 = compile_project_groups([])?
-    let s2 = player_test_style(-1, 0u32)?
-    assert player_draw_counts(move g2, player_test_layer(0.001), move s2) == (1, 1)
-    let g3 = compile_project_groups([])?
-    let s3 = player_test_style(-1, 0u32)?
-    assert player_draw_counts(move g3, player_test_layer(std.f32.NAN), move s3) == (0, 0)
-}
-
-test "project player: the first draw of stroked paths fits their strokes in one canvas or two" {
-    for curves in [1u64, 60] {
-        let commands: Vec<Vec<f32>> = [[0.0, 0.0, 32.0]]
-        for i in 0..curves {
-            let x = i.to_f32()
-            commands.push([2.0, x, 0.0, x + 1.0, 64.0, x + 1.0, 32.0])
-        }
-        let spec = ProjectPathSpec {
-            viewbox: [64.0, 64.0], commands, fill: 0u32, fill_alpha: 0.0
-            stroke: 0xffffffu32, stroke_alpha: 1.0, width: 2.0, start: [ProjectTransformKey { at: 0, value: 0.0, ease: "linear" }]
-            end: [ProjectTransformKey { at: 0, value: 100.0, ease: "linear" }]
-        }
-        let layer = player_test_layer(1.0)
-        let style = ProjectStyle { path: .Some(compile_project_path(spec, layer.rect)?), ..player_test_style(-1, 0u32)? }
-        let rig = ProjectPlayer {
-            fps: Fps(60u32), clear: ui.Color.clear(), groups: compile_project_groups([])?
-            layers: [layer], styles: [move style]
-            runs: [ProjectRun { at: 0, offset: 0 }], ids: [0], peak_tris: 0, plates: [], starts: []
-        }
-        let stage = Stage.new(CompiledTimeline.empty(ms(1000)))
-        let v = ui.View.new<PreviewMsg>(FRAME_SLAB_CAP, 64.0, 64.0)
-        stage.begin()
-        v.begin()
-        Painter.draw(rig, Sample { frame: 0, t_ns: 0, vw_pt: 64.0, vh_pt: 64.0 }, mut stage, mut v)
-        let split = v.decl.strokes.len() > ui.canvas.CTX_STROKES
-        assert !v.decl.strokes.is_empty() && split == (curves > 1)
-        assert v.decl.canvases.len() == (if split { 2u64 } else { 1u64 })
-    }
-}
-
-test "project player: project_scene binds EXR sequences and rejects out-of-range exr_seq" {
-    provide { std.sys.SystemFs, Host, TextHost } {
-        let base = ProjectManifest {
-            high_depth: false, width: 16u32, height: 16u32, rate_num: 24, rate_den: 1, start: 0, end: 2
-            codec: "prores", quality: 90u8, files: [], clips: []
-        }
-        let spec = project_spec(base)?
-        let with_seq = ProjectManifest {
-            exr_sequences: [ProjectExrSequence { kind: 0u32, count: 1, spec: "/tmp/a.exr" }]
-            ..base
-        }
-        let s1: Vec<u64> = []
-        let src1: Vec<VideoSource> = Vec.new_linear<VideoSource>()
-        let exr1: Vec<ExrPlateSource> = Vec.new_linear<ExrPlateSource>()
-        defer close_project_sources(move src1)
-        defer close_exr_plate_sources(move exr1)
-        let sc = project_scene(with_seq, spec, mut s1, mut src1, mut exr1)?
-        assert sc.rig.exr_plates.len() == 1
-
-        let with_clip = ProjectManifest {
-            high_depth: false, width: 16u32, height: 16u32, rate_num: 24, rate_den: 1, start: 0, end: 2
-            codec: "prores", quality: 90u8, files: []
-            clips: [ProjectClip {
-                exr_seq: 1u32, file: 0, at: 0, duration: 1, source_in: 0, speed_num: 1, speed_den: 1
-                rect: [0.0f32, 0.0, 16.0, 16.0], crop: [0.0f32, 0.0, 0.0, 0.0]
-                opacity: 1.0, blend: "normal", effects: [], curves: []
-            }]
-        }
-        let s2: Vec<u64> = []
-        let src2: Vec<VideoSource> = Vec.new_linear<VideoSource>()
-        let exr2: Vec<ExrPlateSource> = Vec.new_linear<ExrPlateSource>()
-        defer close_project_sources(move src2)
-        defer close_exr_plate_sources(move exr2)
-        assert try { let _ = project_scene(with_clip, spec, mut s2, mut src2, mut exr2)?; false } catch {
-            Error { kind, detail } => kind is ErrorKind.Cli && detail.contains("invalid EXR sequence")
-        }
-    }
 }

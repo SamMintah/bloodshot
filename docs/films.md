@@ -34,7 +34,8 @@ On macOS, the compiled film also accepts these commands:
 ```sh
 ./target/copper_relay --preview                    # interactive scrubber
 ./target/copper_relay --still frame.png --at 1.5s  # one sRGB still
+./target/copper_relay -o review.mp4 --layout-size  # 1 px/pt preview (keeps framing, fps, shutter, audio)
 ./target/copper_relay -o out.mp4 --preset master   # export presets: master, social-x, prores, ...
 ```
 
-`copper_relay` synthesises its own audio to a temporary WAV file per run (pass `--audio-out target/copper_relay.wav` to save a copy) and needs no external assets.
+`copper_relay` synthesises its own audio to a temporary WAV file on audio-using runs (guarded by `FilmCli.uses_audio()`, so silent commands such as `--still`, `--stills`, `--crop`, `--dump-layout` and `--lint --no-audio` skip it; pass `--audio-out target/copper_relay.wav` to save a copy) and needs no external assets.

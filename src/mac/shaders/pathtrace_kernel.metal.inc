@@ -42,6 +42,18 @@ inline void reduce_eye(thread EyeSample &eye,thread float &nearest,thread float 
     }
 }
 
+inline void lg_zero(thread LightGroups &lg) {
+    #pragma unroll
+    for (uint k=0;k<kLightGroupCount;++k) lg.g[k]=float3(0);
+}
+inline void reduce_light_groups(thread LightGroups &lg,uint lanes) {
+    if (!write_light_groups) return;
+    for (ushort step=1;step<lanes;step*=2) {
+        #pragma unroll
+        for (uint k=0;k<kLightGroupCount;++k) lg.g[k]+=simd_shuffle_xor(lg.g[k],step);
+    }
+}
+
 // Exposed Reinhard + sRGB OETF maps HDR radiance into perceptual [0, 1] display space
 // so adaptive error thresholds track visible noise instead of raw linear HDR swings.
 inline float3 percept_tm(float3 c) {
@@ -49,6 +61,8 @@ inline float3 percept_tm(float3 c) {
     x = x / (1.f + x);
     return select(1.055f * pow(max(x, 0.0031308f), 1.f / 2.4f) - 0.055f, 12.92f * x, x <= 0.0031308f);
 }
+
+struct TraceGrid { uint2 start; uint2 origin; uint2 full; };
 
 kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         device const Vertex *vertices [[buffer(1)]], device const uint *indices [[buffer(2)]],
@@ -77,12 +91,18 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         ThermalGrid ac [[texture(24)]], ThermalGrid bc [[texture(25)]],
                         AeLut lut [[texture(26)]], ThermalGrid flux36 [[texture(27)]],
                         constant AetherUni &aether [[buffer(18)]], constant CryoSet &cold [[buffer(19)]],
+#elif SPECIALIZE && MOVING && !DEFORMING
+                        instance_acceleration_structure staticTree [[buffer(12), function_constant(has_split_tlas)]],
 #endif
                         constant TraceExtra &traceExtra [[buffer(13)]], constant float4 &localLight [[buffer(15)]],
                         texture2d<half,access::write> volumeOut [[texture(28)]],
                         texture2d<half,access::write> skyOut [[texture(29)]],
                         texture2d<half,access::write> transmissionOut [[texture(30)]],
                         texture2d<half,access::write> matteOut [[texture(31)]],
+                        texture2d<half,access::write> group0Out [[texture(32)]], texture2d<half,access::write> group1Out [[texture(33)]],
+                        texture2d<half,access::write> group2Out [[texture(34)]], texture2d<half,access::write> group3Out [[texture(35)]],
+                        texture2d<half,access::write> group4Out [[texture(36)]], texture2d<half,access::write> group5Out [[texture(37)]],
+                        texture2d<half,access::write> group6Out [[texture(38)]], texture2d<half,access::write> group7Out [[texture(39)]],
 #if SPECIALIZE
                         SphereTree sphereTree [[buffer(20), function_constant(has_spheres)]],
                         SphereTable sphereIft [[buffer(21), function_constant(has_spheres)]],
@@ -98,8 +118,9 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                         device uint *adaptTag [[buffer(27)]], constant AdaptParams &ap [[buffer(28)]],
                         device uchar *adaptAlive [[buffer(29)]],
                         constant uint2 &batch [[buffer(7)]], device AdaptState *prefix [[buffer(30)]],
-                        constant uint2 &start [[buffer(8)]], uint2 grid [[thread_position_in_grid]],
-                        uint simdLane [[thread_index_in_simdgroup]]) {
+                        constant TraceGrid &tg [[buffer(8)]], uint2 grid [[thread_position_in_grid]],
+                        uint2 dispatchSize [[threads_per_grid]], uint simdLane [[thread_index_in_simdgroup]]) {
+    uint2 start=tg.start, origin=tg.origin, full=tg.full;
     bool refine=studio_mis && cam.shutter.w>cam.quality.x;
     bool extraPass=refine && start.y==~0u;
     bool temporal=temporal_filter(cam);
@@ -126,16 +147,23 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         p=pending[item*2+start.x];
     }
     uint shard=grid.x&(cohortLanes-1u);
-    if (p.x>=dst.get_width()) return;
+    uint2 wp=p-origin;
+    if (p.x>=full.x || wp.x>=dst.get_width() || wp.y>=dst.get_height()) return;
     uint phase=uint(cam.temporal.x)*0x9e3779b9u;
-    uint seed=hash32(p.y*dst.get_width()+p.x+phase);
+    uint seed=hash32(p.y*full.x+p.x+phase);
 #if SPECIALIZE
     SphereScene spheres={};
     if (has_spheres) spheres={sphereTree,sphereIft,sphereData,sphereClouds,sphereHdr};
+#if MOVING && !DEFORMING && BS_SURFACE_ONLY
+    World scene={tree,objects,{vertices,indices,&bank,seed},spheres,{}};
+    if (has_split_tlas) scene.staticTree=staticTree;
+#else
     World scene={tree,objects,{vertices,indices,&bank,seed},spheres};
+#endif
 #else
     World scene={tree,objects,{vertices,indices,&bank,seed}};
 #endif
+    scene.coverage.behindBound=traceExtra.air1.z;
     uint first=temporal ? uint(anchor.read(p).w)-1u : extraPass ? pane_image : ~0u;
     // Keep the temporal primary label out of a SIMD-uniform register across the
     // sample loop. On M5 a whole 32-lane SIMD group can otherwise clobber it
@@ -144,8 +172,11 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     if (temporal) temporalFirst=first;
     bool mixed=false, multiple=false, seen=false;
     uint other=~0u, outside=0, paneImages=0;
-    float2 size=float2(dst.get_width(),dst.get_height());
+    float paneDepth=60000.f;
+    float2 size=float2(full.x,full.y);
     EyeSample eyeSum={};
+    LightGroups lgSum;
+    if (write_light_groups) lg_zero(lgSum);
     float4 a=0, b=0, normal=0, base=0;
     float3 glint=0, fresnel=0;
     float3 sky=is_null_texture(backdrop) ? float3(0) : float3(backdrop.read(p).rgb);
@@ -248,7 +279,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
 #if !BS_SURFACE_ONLY
     AeMaps mx = {ao,bo,ac,bc,lut,flux36,env};
     AeMemo eyeMemo = {};
-    bool useMemo = has_thermal && (uint(aether.mode.y) & 64u) == 0u && plume_count(bank) <= 1u && aether.micro.z > 0.f && count >= ae36Reps && (count % ae36Reps) == 0u
+    bool useMemo = has_thermal && (uint(aether.mode.y) & 64u) == 0u && plume_count(bank) <= 1u && ae_memo_eligible(aether) && count >= ae36Reps && (count % ae36Reps) == 0u
         && (sample_lanes == 1u || ordered) && !temporal && !extraPass && !studio_mis && !orbit
         && !has_stars && !has_panes && !has_dispersion && !has_adaptive && cam.limits.z <= 0.f;
 #else
@@ -257,11 +288,16 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
     uint visit0=shard/slices;
     // A viewer batch is a uniform Sobol range. Continue the *unclipped*
     // moments in sampling order; the current display resolve is disposable.
-    uint pixel=p.y*dst.get_width()+p.x;
+    uint pixel=p.y*full.x+p.x;
     if (batch.y) {
         useMemo=false;
         visit0=batch.x+shard;
-        count=batch.x+uint(cam.quality.x);
+        // Fixed surface passes use absolute [start,end) sample IDs and
+        // a tile-local prefix. Viewer batches keep their full-frame index.
+        if (flat_loop) {
+            pixel=grid.y*dispatchSize.x+grid.x;
+            count=batch.y;
+        } else count=batch.x+uint(cam.quality.x);
         if (batch.x && !shard) {
             AdaptState prev=prefix[pixel];
             a=prev.a; b=prev.b;
@@ -271,7 +307,8 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             brightest={prev.bDiff.xyz,prev.bGloss.xyz};
             runner={prev.rDiff.xyz,prev.rGloss.xyz};
             distanceSum=prev.aux.w; distances=prev.bDiff.w;
-            fresnel=prev.aux.xyz; directStar=prev.rGloss.w;
+            fresnel=prev.aux.xyz;
+            if (has_panes && has_volumetrics && !orbit) paneDepth=prev.rGloss.w; else directStar=prev.rGloss.w;
             first=prev.meta.x; paneImages=prev.meta.y & 65535u;
             mixed=(prev.meta.y & 65536u)!=0;
             triplets=(prev.meta.y & 131072u)!=0;
@@ -285,6 +322,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             AdaptState st=adaptState[lp.y*ap.tileW+lp.x];
             a=st.a; b=st.b;
             if ((ap.outFlags & 8u) != 0u) normal=st.normal;
+            if (has_panes && has_volumetrics && (ap.outFlags & 8u) != 0u) paneDepth=st.rGloss.w;
             if ((ap.outFlags & 4u) != 0u) base=st.base;
             auxRgb=st.aux.xyz;
             if ((ap.outFlags & 1u) != 0u) distanceSum=st.aux.w;
@@ -338,6 +376,8 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         // differences between colour bands are not Monte Carlo noise.
         Guide g;
         Light pathLight={float3(0),float3(0)};
+        LightGroups sampleLg;
+        if (write_light_groups) lg_zero(sampleLg);
         float3 mirrors=0;
         uint lanes=1;
         [[unroll(1)]] for (uint lane=0;lane<(has_dispersion ? lanes : 1u);++lane) {
@@ -346,13 +386,15 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             if (slice) break;
             float3 mirror=0;
             EyeSample eye={};
+            LightGroups laneLg;
+            if (write_light_groups) lg_zero(laneLg);
             PrimaryRay eyeRay={};
 #if BS_SURFACE_ONLY
-            FlatAcc flatAcc={a,b,normal,base,worst,second,third,brightest,runner,first,paneImages,mixed};
+            FlatAcc flatAcc={a,b,normal,base,worst,second,third,paneDepth,brightest,runner,first,paneImages,mixed};
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
                          eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,localLight,traceExtra,
-                         sobol,low,size,dot(dir,lens.fwd),shot.flux,count,flatAcc);
+                         sobol,low,size,dot(dir,lens.fwd),shot.flux,count,flatAcc,write_light_groups ? &laneLg : nullptr);
             if (flat_loop) {
                 a=flatAcc.a;
                 b=flatAcc.b;
@@ -364,6 +406,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                 brightest=flatAcc.brightest; runner=flatAcc.runner;
                 first=flatAcc.first;
                 paneImages=flatAcc.paneImages;
+                if (has_panes && has_volumetrics) paneDepth=flatAcc.paneDepth;
                 mixed=flatAcc.mixed;
                 break;
             }
@@ -371,7 +414,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
                 !is_null_texture(backdrop),
                          eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,mx,
-                             useMemo ? &eyeMemo : nullptr,embers,localLight,cold,traceExtra);
+                             useMemo ? &eyeMemo : nullptr,embers,localLight,cold,traceExtra,write_light_groups ? &laneLg : nullptr);
 #endif
             if (traceExtra.pupil.x>0) {
                 l.diffuse*=shot.flux;
@@ -389,6 +432,14 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             if (write_primary && !lane) {
                 nearest=min(nearest,eyeRay.distance);
                 transmission+=eyeRay.transmission;
+            }
+            if (write_light_groups) {
+                #pragma unroll
+                for (uint k=0;k<kLightGroupCount;++k) {
+                    float3 gv=laneLg.g[k];
+                    if (traceExtra.pupil.x>0) gv*=shot.flux;
+                    sampleLg.g[k]+=finite3(gv);
+                }
             }
             pathLight.diffuse+=finite3(l.diffuse);
             pathLight.glossy+=finite3(l.glossy);
@@ -414,11 +465,19 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
         g.specular=finite3(g.specular);
         if (studio_mis && g.cover && !all((as_type<uint4>(g.window)&0x7fffffffu)<0x7f800000u))
             g.window=float4(0,0,0,60000.f);
+        if (write_light_groups) {
+            float invL=(has_dispersion && lanes>1u) ? (1.f/float(lanes)) : 1.f;
+            #pragma unroll
+            for (uint k=0;k<kLightGroupCount;++k) lgSum.g[k]+=finite3(sampleLg.g[k])*invL;
+        }
         if (ordered) {
             // Reduce the last full quartet while all peers still participate
             // in the light shuffles. After the loop Metal can return zeros
             // for peer lanes, losing both depth and transmittance.
-            if (visit+cohortLanes>=count) reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+            if (visit+cohortLanes>=count) {
+                reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+                reduce_light_groups(lgSum,cohortLanes);
+            }
             // Only shard zero publishes. XOR with 0,1,2,3 on that lane sees
             // ascending s. Every peer participates in every shuffle.
             // The first *transmitted* sample sets the surface label.
@@ -429,16 +488,19 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
             bool needAov=needFilter || write_aov;
             bool needGeo=has_filter || has_photons || has_volumetrics || write_aov;
             float4 surface=float4(g.albedo,g.rough);
-            float vz=clamp(g.depth*dot(dir,lens.fwd),0.f,65000.f);
+            float vz=(has_panes && has_volumetrics && g.instance==pane_image && g.depth>=60000.f)
+                ? 60000.f : clamp(g.depth*dot(dir,lens.fwd),0.f,65000.f);
             bool inAux=adaptWave && ((visit & ((ap.outFlags & 32u) != 0u ? 8u : 4u)) == 0u);
             #pragma unroll
             for (ushort j=0;j<4;++j) {
                 Light item={simd_shuffle_xor(pathLight.diffuse,j),simd_shuffle_xor(pathLight.glossy,j)};
                 float3 itemGlint=needGlint ? simd_shuffle_xor(mirrors,j) : float3(0);
                 if (needGlint) glint+=itemGlint;
+                bool isPane=false;
                 if (needAov || needGeo || adaptWave) {
                     uint id=simd_shuffle_xor(g.instance,j);
-                    if ((has_panes || has_glass || has_alpha) && id==pane_image) ++paneImages;
+                    isPane=(has_panes || has_glass || has_alpha) && id==pane_image;
+                    if (isPane) ++paneImages;
                     else {
                         if (s+j==paneImages) first=id;
                         mixed=mixed || id!=first;
@@ -448,7 +510,12 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                     float d=simd_shuffle_xor(g.second,j);
                     if (d>0) { distanceSum+=d; ++distances; }
                 }
-                if (needGeo) normal+=float4(simd_shuffle_xor(g.normal,j),simd_shuffle_xor(vz,j));
+                if (needGeo) {
+                    float3 jn=simd_shuffle_xor(g.normal,j);
+                    float jz=simd_shuffle_xor(vz,j);
+                    if (has_panes && has_volumetrics && isPane) paneDepth=min(paneDepth,jz);
+                    else normal+=float4(jn,jz);
+                }
                 if (needAov) base+=simd_shuffle_xor(surface,j);
                 if (adaptWave && !shard && winsorize(cam)) {
                     float intensity=peak(item.diffuse+item.glossy);
@@ -523,19 +590,24 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
                 float3 corona=finite3(coronal_radiance(star,cam,eye,limit,s%strata,strata,hash32(seed+s),slice,slices));
                 if (traceExtra.pupil.x>0) corona*=shot.flux;
                 if (write_volume) eyeSum.volume+=corona;
+                if (write_light_groups) lg_add(&lgSum,object_light_group(star),corona);
                 pathLight.glossy+=corona;
             }
             if (!slice && star.cone.w>0 && g.instance==~0u) {
                 float3 stars=finite3(star.cone.w*stellar_sky(dir,2*lens.slope/size.y,star.finish.y));
                 if (traceExtra.pupil.x>0) stars*=shot.flux;
                 if (write_sky) eyeSum.sky+=stars;
+                if (write_light_groups) lg_add(&lgSum,0u,stars);
                 pathLight.glossy+=stars;
             }
         }
         if (has_corona) pathLight.glossy=finite3(pathLight.glossy);
         float3 rgb=pathLight.diffuse+pathLight.glossy;
         deposit(cam,pathLight,a,b,worst,second,third,brightest,runner);
-        normal+=float4(g.normal,clamp(g.depth*dot(dir,lens.fwd),0.f,65000.f));
+        float vz=clamp(g.depth*dot(dir,lens.fwd),0.f,65000.f);
+        if (has_panes && has_volumetrics && image) {
+            if (g.depth<60000.f) paneDepth=min(paneDepth,vz);
+        } else normal+=float4(g.normal,vz);
         base+=float4(g.albedo,g.rough);
         if (studio_mis && spatial_filter(cam)) fresnel+=g.specular;
         if (has_adaptive) {

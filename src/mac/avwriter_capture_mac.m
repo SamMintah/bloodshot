@@ -15,6 +15,7 @@
 #import "media_shared.h"
 #import <IOSurface/IOSurface.h>
 #import <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
 
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
@@ -31,6 +32,7 @@ typedef struct {
     id<MTLBuffer> pixels;
     size_t stride;
     bool captured;
+    bool deep;
 } RgbCapture;
 static RgbCapture rgb_slots[RGB_SLOTS];
 
@@ -73,7 +75,7 @@ static bool rgb_alloc(RgbCapture *c, uint32_t w, uint32_t h) {
     return c->signal != nil;
 }
 
-uint64_t bs_rgb16_open(uint32_t w, uint32_t h) {
+static uint64_t bs_rgb16_open(uint32_t w, uint32_t h, bool deep) {
     if (!w || !h || (w == 1 && h == 1) || w > 16384 || h > 16384 || (w > 16384/3 && h > 16384/3)) return 0;
     uint64_t handle = 0;
     pthread_mutex_lock(&bs_cv_mu);
@@ -82,6 +84,7 @@ uint64_t bs_rgb16_open(uint32_t w, uint32_t h) {
             RgbCapture *c = &rgb_slots[i];
             if (c->pixels) continue;
             if (rgb_alloc(c,w,h)) {
+                c->deep = deep;
                 c->generation = bs_handle_next_gen(c->generation);
                 handle = bs_handle_make(RGB_BASE+i,c->generation);
             } else *c = (RgbCapture){ .generation = c->generation };
@@ -102,7 +105,8 @@ bool bs_rgb16_close(uint64_t handle) {
 }
 
 uint64_t bs_raw_capture_open(uint64_t codec_id, uint32_t w, uint32_t h) {
-    if (codec_id == BS_AV_CAPTURE_RGB48) return bs_rgb16_open(w, h);
+    if (codec_id == BS_AV_CAPTURE_RGB48 || codec_id == (BS_AV_CAPTURE_RGB48 | BS_AV_CODEC_DEEP))
+        return bs_rgb16_open(w, h, (codec_id & BS_AV_CODEC_DEEP) != 0uLL);
     if (codec_id == BS_AV_CAPTURE_YUV420P) return bs_yuv420_open(w, h);
     return 0;
 }
@@ -124,6 +128,22 @@ static void rgb_bytes(const uint8_t *bgra, uint8_t *dst, size_t count) {
             lut[i] = (uint16_t)lround(65535*v);
         }
     });
+    const size_t chunk = 65536u;
+    const uintptr_t srcAddr = (uintptr_t)bgra, dstAddr = (uintptr_t)dst;
+    const bool disjoint = dstAddr >= srcAddr + 4u * count || srcAddr >= dstAddr + 6u * count;
+    if (disjoint && count >= chunk * 2u) {
+        const size_t n = (count + chunk - 1u) / chunk;
+        const uint16_t *table = lut;
+        dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t c) {
+            const size_t i0 = c * chunk;
+            const size_t i1 = i0 + chunk < count ? i0 + chunk : count;
+            for (size_t i = i0; i < i1; ++i) {
+                uint16_t rgb[3] = {table[bgra[4*i+2]],table[bgra[4*i+1]],table[bgra[4*i]]};
+                memcpy(dst+6*i,rgb,sizeof(rgb));
+            }
+        });
+        return;
+    }
     // A canvas row can expand in place in the larger RGB48 signal buffer.
     for (size_t i=count; i-- > 0;) {
         uint16_t rgb[3] = {lut[bgra[4*i+2]],lut[bgra[4*i+1]],lut[bgra[4*i]]};
@@ -134,6 +154,11 @@ static void rgb_bytes(const uint8_t *bgra, uint8_t *dst, size_t count) {
 static bool rgb_resolve(RgbCapture *c, const BsCanvas *cv) {
     const uint32_t w = (uint32_t)c->ui.width, h = (uint32_t)c->ui.height;
     if (cv->av.dst != c->ui || w != cv->width || h != cv->height) return false;
+    if (c->deep) {
+        // The float canvas already encoded linear light straight into c->signal (film_rgb48).
+        const bool emits = !cv->blur_on || (cv->blur_flags & BS_BLUR_LAST) != 0u;
+        return cv->deep && emits && cv->tails_done && cv->av.output == BS_OUT_RGB48 && cv->av.signal == c->signal;
+    }
     // Recover the original inputs, never the 8-bit display resolve. With
     // a shutter, both scene and title integral already live in HDR textures.
     id<MTLTexture> src = c->srgb, ink = nil;
@@ -163,12 +188,25 @@ static bool rgb_resolve(RgbCapture *c, const BsCanvas *cv) {
     const size_t bytes = c->signal.width*2;
     uint8_t *base = c->pixels.contents;
     [c->ui getBytes:base bytesPerRow:pitch fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
-    for (uint32_t y=0; y<h; ++y) {
-        uint8_t *row = base + y*pitch;
-        rgb_bytes(row,row,w);
-        for (size_t j = parts - 1; j > 0; --j) {
-            memmove(row + j * c->stride, row + j * bytes, bytes);
+    const size_t stride = c->stride;
+    const uint32_t strip = 32u;
+    const size_t strips = ((size_t)h + strip - 1u) / strip;
+    void (^expand)(uint32_t, uint32_t) = ^(uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            uint8_t *row = base + (size_t)y * pitch;
+            rgb_bytes(row, row, w);
+            for (size_t j = parts - 1; j > 0; --j) {
+                memmove(row + j * stride, row + j * bytes, bytes);
+            }
         }
+    };
+    if (strips > 1u && (uint64_t)w * (uint64_t)h >= 131072u) {
+        dispatch_apply(strips, DISPATCH_APPLY_AUTO, ^(size_t s) {
+            const uint32_t y0 = (uint32_t)(s * strip);
+            expand(y0, y0 + strip < h ? y0 + strip : h);
+        });
+    } else {
+        expand(0u, h);
     }
     return true;
 }
@@ -183,7 +221,9 @@ static bool rgb_receipt(uint64_t handle, const uint8_t *bgra, uint64_t length,
     const size_t count = c ? c->ui.width*c->ui.height : 0;
     const bool payload = capacity == 64 + count*6;
     bool ok = false;
-    if (payload && count && bgra && length >= 4*count) {
+    if (c && c->deep && bgra && length > 0) {
+        bs_av_set_error("this encoder takes only frames from the float canvas");
+    } else if (payload && count && bgra && length >= 4*count) {
         rgb_bytes(bgra,out+64,count);
         ok = CC_SHA256(out+64,(CC_LONG)(6*count),digest) != NULL;
     } else if (c && c->captured && (capacity == 64 || payload)) {
@@ -223,6 +263,7 @@ static BsAvLayout av_layout(BsOutput output) {
             2u,
         };
     case BS_OUT_444_16: return (BsAvLayout){ kCVPixelFormatType_4444AYpCbCr16, { MTLPixelFormatRGBA16Unorm }, 8u };
+    case BS_OUT_RGB48:
     case BS_OUT_BGRA8: break;
     }
     return (BsAvLayout){ kCVPixelFormatType_32BGRA, { MTLPixelFormatBGRA8Unorm }, 4u };
@@ -264,6 +305,10 @@ bool bs_av_stage_target(uint64_t av_handle, BsAvTarget *target, char *err_buf, s
     if (rgb) {
         rgb->captured = false;
         target->dst = rgb->ui;
+        if (rgb->deep) {
+            target->output = BS_OUT_RGB48;
+            target->signal = rgb->signal;
+        }
         return true;
     }
     BsAvWriter *s = bs_av_slot_acquire(av_handle);
@@ -503,7 +548,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_commit_captured(uint64_t handle) {
         if (!bs_av_frame_ready(s, &pts)) {
             CVPixelBufferRelease(pb);
         } else {
-            bs_av_attach_bt709(pb);
+            bs_av_attach_bt709(pb, s->srgb_transfer);
             if (av_layout(s->output).plane[1] != MTLPixelFormatInvalid) {
                 CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
                                       kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);

@@ -87,7 +87,7 @@ fn thermal(s:Surface,l:Closure,view:vec3f,n:Net,key:u32,time:f32,last:bool)->Spl
     let point=disk(draw(n,dim+2u),q.w*draw(n,dim+1u));
     d+=point.x*frame[0]+point.y*frame[1];
     let back=l.through>0. && dot(d,s.axes[2])<0.;
-    var p=offset(s.point,select(s.geometric,-s.geometric,back));
+    var p=surfOffset(s,select(s.geometric,-s.geometric,back));
     if(hasFiber && l.fiber) {p=fiberOrigin(s,d);}
     d+=s.point-p;
     let d2=dot(d,d);let dist=sqrt(d2);
@@ -102,5 +102,5 @@ fn thermal(s:Surface,l:Closure,view:vec3f,n:Net,key:u32,time:f32,last:bool)->Spl
     let t=soot(ray,dist,time,draw(n,dim+3u))*attenuation(p,d,dist,hash32(n.seed+n.sample*53u+dim));
     let f=evaluate(l,d,s.axes);
     let scale=flux*vis*(t/(d2+q.w));
-    return Split((f.matte+f.spec*select(1.-fireCone(l,s,view,d),1.,last))*scale,f.matte*scale);
+    return Split((f.matte+f.spec*select(1.-fireCone(l,s,view,d),1.,last))*scale,f.matte*scale,0u);
 }

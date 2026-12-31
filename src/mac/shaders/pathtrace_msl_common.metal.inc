@@ -30,8 +30,8 @@ static_assert(__builtin_offsetof(Camera, target) == 16 && __builtin_offsetof(Cam
               __builtin_offsetof(Camera, grid) == 240 && __builtin_offsetof(Camera, temporal) == 256 &&
               __builtin_offsetof(Camera, bank) == 272 && __builtin_offsetof(Camera, aerosol) == 288 &&
               __builtin_offsetof(Camera, extent) == 304, "Camera ABI offsets");
-struct TraceExtra { float4 fog0, fog1, fog2, pupil; };
-static_assert(sizeof(TraceExtra) == 64, "TraceExtra ABI");
+struct TraceExtra { float4 fog0, fog1, fog2, pupil, fog3, fog4, air0, air1; };
+static_assert(sizeof(TraceExtra) == 128, "TraceExtra ABI");
 struct Net { uint4 a,b,c; };
 // Active as well as inactive branches are constant in the trace PSO.
 // The control pipeline and non-trace entry points inspect the packet.
@@ -39,6 +39,27 @@ bool temporal_filter(constant Camera &c) { return runtime_features ? c.temporal.
 bool spatial_filter(constant Camera &c) { return runtime_features ? c.quality.z>0 : has_filter; }
 bool split_glass(constant Camera &c) { return runtime_features ? c.shutter.z>0 : has_split; }
 bool probe_grid(constant Camera &c) { return runtime_features ? c.grid.w>0 : has_probes; }
+float probe_weight(constant Camera &c, float3 pos, float3 n) {
+    if (!probe_grid(c)) return 0.f;
+    float3 coord = (pos - c.lattice.xyz) / c.lattice.w + .16f * n;
+    float3 upper = max(float3(0.f), c.grid.xyz - 1.f);
+    float3 clamped = clamp(coord, float3(0.f), upper);
+    return 1.f - smoothstep(.5f, 1.5f, length(coord - clamped));
+}
+uint lamp_ignore(device const Object &lamp) {
+    if (!has_shadow_groups) return 0u;
+    float k = lamp.finish.w;
+    return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
+}
+constant uint kLightGroupCount = 8u;
+struct LightGroups { float3 g[kLightGroupCount]; };
+inline uint object_light_group(device const Object &o) {
+    if (!write_light_groups) return 0u;
+    return (o.finish.w >= 0.f || o.finish.w == -3.f) ? ((uint(o.origin.w) >> 10u) & 7u) : 0u;
+}
+inline void lg_add(thread LightGroups *lg, uint group, float3 power) {
+    if (write_light_groups && lg) lg->g[group & 7u] += power;
+}
 bool key_light(constant Camera &c) { return runtime_features ? c.tuning.w>0 : has_sun; }
 bool winsorize(constant Camera &c) { return runtime_features ? c.limits.x>0 : has_knee; }
 constant float pi = M_PI_F;
@@ -102,13 +123,6 @@ float plasma_noise(float3 p) {
     return mix(u.x,u.y,f.y);
 }
 
-#if MOVING == 2
-#define WORLD_TAGS instancing,instance_motion,primitive_motion
-#elif MOVING
-#define WORLD_TAGS instancing,instance_motion
-#else
-#define WORLD_TAGS instancing
-#endif
 using Tree=acceleration_structure<WORLD_TAGS>;
 using Query=intersector<triangle_data,WORLD_TAGS>;
 auto intersect_ray(intersector<triangle_data,instancing> q,ray r,instance_acceleration_structure tree,uint mask,float) {
@@ -139,7 +153,8 @@ Lens lens_at(constant Camera &c, float time) {
     if (dot(diff,diff)<=1e-20f) diff=c.target.xyz-c.eye.xyz;
     float3 f=dot(diff,diff)>1e-20f ? normalize(diff) : float3(0,0,1), right=lens_right(-f);
     float spin=c.bank.y-c.bank.x;
-    float a=(c.bank.x+t*(spin-360.f*rint(spin/360.f)))*.01745329252f;
+    // Keep IEEE division under MTLMathModeRelaxed so near-half-turn wraps match CPU and PassReveal3D.
+    float a=(c.bank.x+t*(spin-360.f*round(precise::divide(spin,360.f))))*.01745329252f;
     right=cos(a)*right-sin(a)*cross(right,f);
     if (t>0) {
         float3 open_diff=c.target.xyz-c.eye.xyz;
@@ -236,7 +251,7 @@ static inline MediumStack medium_empty() {
     return MediumStack{{-1,-1,-1,-1,-1,-1,-1,-1},{0,0,0,0,0,0,0,0},0};
 }
 static inline int medium_top(thread const MediumStack &st) { return st.n>0 ? st.id[st.n-1] : -1; }
-static inline uchar medium_top_prio(thread const MediumStack &st) { return st.n>0 ? st.prio[st.n-1] : uchar(0); }
+static inline uchar medium_top_prio(thread const MediumStack &st) { return (has_mat_ext || has_hetero_medium) && st.n>0 ? st.prio[st.n-1] : uchar(0); }
 static inline bool medium_has(thread const MediumStack &st, int obj) {
     for (int i=st.n-1;i>=0;--i)
         if (st.id[i]==obj) return true;
@@ -244,6 +259,12 @@ static inline bool medium_has(thread const MediumStack &st, int obj) {
 }
 static inline void medium_push(thread MediumStack &st, int obj, uchar prio=0) {
     if (medium_has(st,obj)) return;
+    if (!has_mat_ext && !has_hetero_medium) {
+        // All priorities tie. Preserve the eight-slot overflow rule.
+        if (st.n<kMediumStackCap) ++st.n;
+        st.id[st.n-1]=obj;
+        return;
+    }
     int pos=st.n;
     while (pos>0 && st.prio[pos-1]>prio) --pos;
     if (st.n<kMediumStackCap) {
@@ -269,10 +290,11 @@ static inline void medium_push(thread MediumStack &st, int obj, uchar prio=0) {
     }
 }
 static inline int medium_remove(thread MediumStack &st, int obj) {
-    for (int i=st.n-1;i>=0;--i) if (st.id[i]==obj) {
+    if (st.n && medium_top(st)==obj) { --st.n; return medium_top(st); }
+    for (int i=st.n-2;i>=0;--i) if (st.id[i]==obj) {
         for (int j=i;j+1<st.n;++j) {
             st.id[j]=st.id[j+1];
-            st.prio[j]=st.prio[j+1];
+            if (has_mat_ext || has_hetero_medium) st.prio[j]=st.prio[j+1];
         }
         --st.n;
         return medium_top(st);
@@ -280,16 +302,16 @@ static inline int medium_remove(thread MediumStack &st, int obj) {
     return medium_top(st);
 }
 static inline int medium_after_remove(thread const MediumStack &st, int obj) {
-    for (int i=st.n-1;i>=0;--i) if (st.id[i]==obj)
-        return i==st.n-1 ? (st.n>=2 ? st.id[st.n-2] : -1) : st.id[st.n-1];
-    return medium_top(st);
+    // Removing a buried or absent medium leaves the active medium unchanged.
+    int top=medium_top(st);
+    return top==obj ? (st.n>=2 ? st.id[st.n-2] : -1) : top;
 }
 // True when crossing an interior boundary occluded by a higher-priority (or,
 // on exit, currently active) enclosing dielectric. Callers still push/remove
 // the entry so the stack stays accurate once the outer medium is exited.
 static inline bool medium_false_boundary(thread const MediumStack &st, int hitId, uchar hitPrio, bool entering) {
     if (st.n<=0) return false;
-    return entering ? (hitPrio<st.prio[st.n-1]) : (st.id[st.n-1]!=hitId);
+    return entering ? (hitPrio<medium_top_prio(st)) : (st.id[st.n-1]!=hitId);
 }
 static inline float obj_ior(device const Object &o, bool disp, float lambda) {
     return disp && o.optic.z>0 && lambda>0 ? cauchy(o.medium.w,o.optic.z,lambda) : o.medium.w;
@@ -315,11 +337,17 @@ constant uint kCausticHashSlots = 1u << 20;
 constant uint kCausticHashMask = kCausticHashSlots - 1u;
 constant uint kCausticHashProbes = 8u;
 
-inline uint caustic_normal_bucket(float3 ng) {
-    float3 a = abs(ng);
-    if (a.x >= a.y && a.x >= a.z) return ng.x < 0.f ? 1u : 0u;
-    if (a.y >= a.z) return ng.y < 0.f ? 3u : 2u;
-    return ng.z < 0.f ? 5u : 4u;
+// Overlap band for the 6 signed-axis normal buckets, as |n[ax]| / max(|n|).
+// Lookup blends faces smoothly above kCausticReadRatio (~36.9..53.1 deg across
+// a 45 deg seam); deposit fills a wider guard band above kCausticDepositRatio
+// (~21.8..68.2 deg) so bilinear neighbors stay full, while cardinal 0/90 deg
+// receivers still touch a single bucket with no cross-talk.
+constant float kCausticDepositRatio = 0.40f;
+constant float kCausticReadRatio = 0.75f;
+
+inline float3 caustic_axis_weights(float3 a, float amax) {
+    float3 w = smoothstep(float3(kCausticReadRatio), float3(1.f), a / amax);
+    return w / (w.x + w.y + w.z);
 }
 // Chain non-linear hash32 mixes per axis: plain XOR of (coord * odd_prime)
 // cancels two's-complement negation on pairs of odd coordinates ((-x, -z) == (x, z)).
@@ -346,22 +374,24 @@ inline float3 caustic_hash_read(device const uint4 *table, int3 c, uint nb) {
     }
     return float3(0.f);
 }
-// Bilinear in the two tangent axes of the dominant geometric-normal face,
-// summing the two nearest slices along the normal axis so flat receivers on
-// an exact cell boundary (such as y == 0) never split or lose photon energy.
 inline int3 caustic_cell_coord(uint ax, int cu, int cv, int ck) {
     if (ax == 0u) return int3(ck, cu, cv);
     if (ax == 1u) return int3(cv, ck, cu);
     return int3(cu, cv, ck);
 }
-inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 ng, float cell) {
-    uint nb = caustic_normal_bucket(ng);
-    uint ax = nb >> 1u;
-    float3 q = pos / cell;
+// Bilinear in the two tangent axes of one signed geometric-normal face. Each
+// neighbor column projects onto the receiver's tangent plane and sums the two
+// nearest normal-axis slices (three when tilted so a sloped cell stays covered),
+// keeping both exact cell boundaries (such as y == 0) and sloped walls lossless.
+inline float3 caustic_hash_lookup_face(device const uint4 *table, float3 q, float3 n, uint ax) {
+    float nn = ax == 0u ? n.x : (ax == 1u ? n.y : n.z);
+    uint nb = (ax << 1u) | (nn < 0.f ? 1u : 0u);
     float qn = ax == 0u ? q.x : (ax == 1u ? q.y : q.z);
-    float2 quv = (ax == 0u ? q.yz : (ax == 1u ? q.zx : q.xy)) - 0.5f;
-    int k0 = int(floor(qn));
-    int k1 = (qn - float(k0)) < 0.5f ? k0 - 1 : k0 + 1;
+    float2 quv0 = ax == 0u ? q.yz : (ax == 1u ? q.zx : q.xy);
+    float2 nuv = ax == 0u ? n.yz : (ax == 1u ? n.zx : n.xy);
+    float2 slope = nuv / nn;
+    bool threeSlice = 0.5f * (abs(slope.x) + abs(slope.y)) > 0.25f;
+    float2 quv = quv0 - 0.5f;
     int2 i0 = int2(floor(quv));
     float2 f = quv - float2(i0);
     float3 sum = float3(0.f);
@@ -370,10 +400,30 @@ inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 
         for (int du = 0; du < 2; ++du) {
             float w = wv * (du == 0 ? (1.f - f.x) : f.x);
             int cu = i0.x + du, cv = i0.y + dv;
-            float3 v = caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k0), nb)
+            float2 d = float2(float(cu) + 0.5f, float(cv) + 0.5f) - quv0;
+            float qnc = qn - dot(slope, d);
+            int kc = int(floor(qnc));
+            int k1 = (qnc - float(kc)) < 0.5f ? kc - 1 : kc + 1;
+            float3 v = caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, kc), nb)
                      + caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, k1), nb);
+            if (threeSlice)
+                v += caustic_hash_read(table, caustic_cell_coord(ax, cu, cv, 2 * kc - k1), nb);
             sum += w * v;
         }
     }
+    return sum;
+}
+inline float3 caustic_hash_lookup(device const uint4 *table, float3 pos, float3 ng, float cell) {
+    float len2 = dot(ng, ng);
+    if (!(len2 > 0.f) || !(cell > 0.f)) return float3(0.f);
+    float3 n = ng * rsqrt(len2);
+    float3 a = abs(n);
+    float amax = max(a.x, max(a.y, a.z));
+    if (!(amax > 0.f)) return float3(0.f);
+    float3 w = caustic_axis_weights(a, amax);
+    float3 q = pos / cell;
+    float3 sum = float3(0.f);
+    for (uint ax = 0u; ax < 3u; ++ax)
+        if (w[ax] > 0.f) sum += w[ax] * caustic_hash_lookup_face(table, q, n, ax);
     return sum;
 }

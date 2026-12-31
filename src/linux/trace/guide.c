@@ -1,6 +1,7 @@
 // Mid-shutter, mid-pixel pinhole paths for *correspondence*, never colour.
 #include "history.h"
 #include "fuzz.h"
+#include "mat_ext.h"
 
 // Follow the principal transmitted ray. Carry apparent displacement in the
 // front instance's frame. A plane parallel stack of thickness D contributes
@@ -20,7 +21,7 @@ static void transmitted(const World *w,Ray r,Hit h,Surface s,Guide *g,Echo *b) {
     float eta=s.front ? 1/ior : ior,ci=sat(-dot(s.frame.z,r.d)),ct;
     fresnel(ci,eta,&ct);
     if (ct<=0) return;
-    r=(Ray){offset(s.p,-s.geometric),unit(eta*r.d+(eta*ci-ct)*s.frame.z)};
+    r=(Ray){pt_offset(&s,-s.geometric),unit(eta*r.d+(eta*ci-ct)*s.frame.z)};
     h=pt_hit(w,r,.5f,Primary,0,FLT_MAX);
     if (!found(h)) return;
     z+=h.t*(s.front ? 1/ior : 1);
@@ -29,7 +30,7 @@ static void transmitted(const World *w,Ray r,Hit h,Surface s,Guide *g,Echo *b) {
   }
 }
 static void reflected(const World *w,Ray r,Surface s,Guide *g,Echo *b) {
-  Ray ray={offset(s.p,s.geometric),reflect(r.d,g->normal)};
+  Ray ray={pt_offset(&s,s.geometric),reflect(r.d,g->normal)};
   Hit h=pt_hit(w,ray,.5f,reflection_mask(&w->objects[g->id].m),0,FLT_MAX);
   if (!found(h)) return;
   g->second=h.t;
@@ -37,17 +38,79 @@ static void reflected(const World *w,Ray r,Surface s,Guide *g,Echo *b) {
   b->target=h.id;
   b->local=project(dual(pose.b),ray.o+ray.d*h.t-pose.o);
 }
+static bool same_probe(Source a,Source b) {
+  return a.ignore==b.ignore && a.length==b.length &&
+         a.direction.x==b.direction.x && a.direction.y==b.direction.y &&
+         a.direction.z==b.direction.z;
+}
+static bool probe_visibility(const World *w,const Surface *s,const Lobes *l,
+                             V p,V bp,Source t,float u,float v,float choose,float *out) {
+  if (t.pdf<=0) return false;
+  float nd=dot(s->frame.z,t.direction);
+  if (nd>0) {
+    *out=lum(pt_visibility_from(w,p,t.direction,t.length,.5f,0,t.ignore));
+    return true;
+  }
+  if (l->through>0 && nd<0) {
+    Source back=pt_propose(w,bp,u,v,choose,false);
+    if (back.pdf>0 && dot(s->frame.z,back.direction)<0) {
+      *out=lum(pt_visibility_from(w,bp,back.direction,back.length,.5f,0,back.ignore));
+      return true;
+    }
+  }
+  return false;
+}
 // Matched first-bounce lighting probe. Re-evaluate a fixed quadrature in
 // the same light coordinates every tick. Only the change of this proxy is
 // used; the absolute radiance and all fine detail come from the path samples.
 static void lighting(const World *w,const Surface *s,const Material *m,V view,Echo *b) {
   if (!w->light_count || m->finish.w>0 || peak(s->emission)>0) return;
   Lobes l=pt_finish(m,s,view);
-  V p=offset(s->p,s->geometric);
+  V p=pt_offset(s,s->geometric);
+  V bp=l.through>0 ? pt_offset(s,-s->geometric) : p;
   float choose=(1+w->env_p)*.5f;
   Source center=pt_propose(w,p,.5f,.5f,choose,false);
-  if (center.pdf>0 && dot(s->frame.z,center.direction)>0)
-    b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
+  // Probe a deterministic pattern across finite emitters (including hidden-field
+  // panels and finite-radius spherical point lights, which report delta=true)
+  // so blockers crossing only the outer aperture still invalidate stale history.
+  static const float rect_taps[13][2]={
+    {.5f,.5f},
+    {.05f,.05f},{.5f,.05f},{.95f,.05f},
+    {.05f,.5f},            {.95f,.5f},
+    {.05f,.95f},{.5f,.95f},{.95f,.95f},
+    {.25f,.25f},{.75f,.25f},{.25f,.75f},{.75f,.75f},
+  };
+  static const float polar_taps[13][2]={
+    {0.f,0.f},
+    {.45f,0.f},{.45f,.25f},{.45f,.5f},{.45f,.75f},
+    {.92f,0.f},{.92f,.125f},{.92f,.25f},{.92f,.375f},
+    {.92f,.5f},{.92f,.625f},{.92f,.75f},{.92f,.875f},
+  };
+  Source edge0=pt_propose(w,p,0.f,0.f,choose,false);
+  // Also test the 0.92 outer ring: a tiny soft directional light (e.g. 0.02 deg,
+  // cos = 1 - 2^-24) rounds u=0.5 back to the axis while u=0.92 stays off-axis.
+  bool point_like=same_probe(center,edge0) &&
+                  same_probe(edge0,pt_propose(w,p,.92f,0.f,choose,false));
+  bool polar=!point_like && same_probe(edge0,pt_propose(w,p,0.f,.5f,choose,false));
+  const float (*taps)[2]=polar ? polar_taps : rect_taps;
+  unsigned n_taps=point_like ? 1u : 13u,vis_n=0;
+  float vis_sum=0;
+  uint16_t mask=0;
+  for (unsigned k=0;k<n_taps;k++) {
+    float u=taps[k][0],v=taps[k][1];
+    Source t=k==0 ? (polar ? edge0 : center) : pt_propose(w,p,u,v,choose,false);
+    float val=0;
+    if (probe_visibility(w,s,&l,p,bp,t,u,v,choose,&val)) {
+      // Keep the exact center tap separate so a narrow translucent blocker
+      // cannot be diluted below the 0.12 threshold by the 13-tap mean.
+      if (k==0) b->visibility=val;
+      vis_sum+=val;
+      vis_n++;
+      if (val>.5f) mask|=(uint16_t)(1u<<k);
+    }
+  }
+  if (vis_n) b->mean_vis=(uint8_t)(sat(vis_sum/(float)vis_n)*255.f+.5f);
+  b->vis_mask=mask;
   if (center.delta && w->light_count==1) return;
   // Gauss-Legendre on the area light, stratified emitter selection. This
   // estimates low-frequency change; a narrow highlight can miss all taps.
@@ -82,9 +145,10 @@ static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
     if (!m->finish.w && !peak(s.emission)) {
       V ga=s.base;
       if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
-      if (m->fuzz.w>0.f) {
-        float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
-        ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
+      float fw=pt_fuzz_weight(m,&s);
+      if (fw>0.f) {
+        float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(pt_fuzz_rough(m,&s),.01f,1.f)).z;
+        ga=mix(ga,pt_fuzz_color(m,&s)*s.ao,sat(sat(fw)*ef));
       }
       g.tint=vmax(ga,rgb(.002f));
     }

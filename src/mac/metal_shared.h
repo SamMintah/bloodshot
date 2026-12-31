@@ -29,6 +29,142 @@ id<MTLCommandQueue> bs_metal_queue(void);
 // one compile.
 id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString *fn_name, char *err_buf, size_t err_cap);
 
+// Truncated 128-bit SHA-256 key for optional MTLBinaryArchive pipeline caches (metal_archive_mac.m).
+typedef struct {
+    uint64_t hi;
+    uint64_t lo;
+} BsMetalDigest;
+
+typedef struct {
+    const char *log_prefix;
+    const char *lock_name;
+    const char *tmp_prefix;
+    double lib_ms;
+} BsMetalArchiveOpts;
+
+// SHA-256 of tag, raw metadata, device.name, optional device.architecture.name (macOS 14+),
+// kern.osversion, and full MSL source UTF-8.
+BsMetalDigest bs_metal_source_digest(id<MTLDevice> device,
+                                     const char *tag, size_t tag_len,
+                                     const void *meta, size_t meta_len,
+                                     bool include_arch,
+                                     NSString *source);
+
+// SHA-256 key for a general compute library, mixing device identity/architecture, OS build,
+// MTLCompileOptions, and full MSL source UTF-8.
+BsMetalDigest bs_metal_library_digest(id<MTLDevice> device,
+                                      MTLCompileOptions *options,
+                                      NSString *source);
+
+// Returns `<cache_dir>/compute-<kind>-<hash>.metallib`, or nil when BLOODSHOT_NO_CACHE is set
+// or no cache directory can be resolved.
+NSURL *bs_metal_archive_url(const char *kind, BsMetalDigest digest,
+                            NSString *const *names, size_t count);
+
+// Cached SHA-256 digest and default-options MTLLibrary from the shared 64-entry in-process LRU.
+// `bs_metal_cached_digest` never invokes newLibraryWithSource:.
+BsMetalDigest bs_metal_cached_digest(id<MTLDevice> dev, NSString *source);
+id<MTLLibrary> bs_metal_cached_library(id<MTLDevice> dev, NSString *source,
+                                       BsMetalDigest *out_digest, double *out_lib_ms,
+                                       NSError **out_err);
+
+// Builds `descs.count` compute pipelines into `out`, backed by one optional MTLBinaryArchive at
+// `url` (nil = uncached). Uses cross-process flock, atomic 0600 temp+rename, and fails open on
+// unwritable cache directories or corrupt/stale archives. Clears `out` on failure.
+bool bs_metal_archive_build(id<MTLDevice> device,
+                            NSArray<MTLComputePipelineDescriptor *> *descs,
+                            NSURL *url,
+                            const BsMetalArchiveOpts *opts,
+                            id<MTLComputePipelineState> __strong *out,
+                            NSError **err);
+
+// Like bs_metal_archive_build, forwarding `pipe_opts` (e.g. MTLPipelineOptionBindingInfo) and
+// optionally capturing per-pipeline reflection into `out_ref` (may be NULL).
+bool bs_metal_archive_build_reflected(id<MTLDevice> device,
+                                      NSArray<MTLComputePipelineDescriptor *> *descs,
+                                      NSURL *url,
+                                      const BsMetalArchiveOpts *opts,
+                                      MTLPipelineOption pipe_opts,
+                                      id<MTLComputePipelineState> __strong *out,
+                                      MTLComputePipelineReflection *__strong *out_ref,
+                                      NSError **err);
+
+// Loads `descs` from an existing binary archive at `url` with FailOnBinaryArchiveMiss | pipe_opts.
+// When `out_ref` is non-NULL, requires a non-nil reflection for every entry. Clears outputs on miss.
+bool bs_metal_archive_try_load(id<MTLDevice> device,
+                               NSArray<MTLComputePipelineDescriptor *> *descs,
+                               NSURL *url,
+                               MTLPipelineOption pipe_opts,
+                               id<MTLComputePipelineState> __strong *out,
+                               MTLComputePipelineReflection *__strong *out_ref);
+
+// Opens the embedded AIR MTLLibrary directly from an existing MTLBinaryArchive file via
+// newLibraryWithURL:, avoiding newLibraryWithSource: on warm starts. Returns nil when absent,
+// empty, corrupt, or rejected by the runtime so callers fall back to compiling from source.
+id<MTLLibrary> bs_metal_archive_open_library(id<MTLDevice> device, NSURL *url, double *out_lib_ms);
+
+// Warm fast path: loads `count` named compute kernels directly from an existing
+// `compute-<kind>-*.metallib` binary archive without invoking newLibraryWithSource:.
+// Returns false (with `out` cleared) on any miss, corruption, or disabled cache.
+bool bs_metal_archive_try_load_pipelines(id<MTLDevice> device,
+                                         BsMetalDigest digest,
+                                         const char *kind,
+                                         NSString *const *names,
+                                         size_t count,
+                                         id<MTLComputePipelineState> __strong *out);
+
+// Builds `count` named entry points of `lib` (keyed by `digest`) into `out` through one shared
+// `compute-<kind>-*.metallib` archive.
+bool bs_metal_archive_library_pipelines(id<MTLLibrary> lib,
+                                        BsMetalDigest digest,
+                                        const char *kind,
+                                        NSString *const *names,
+                                        size_t count,
+                                        double lib_ms,
+                                        id<MTLComputePipelineState> __strong *out,
+                                        char *err_buf, size_t err_cap);
+
+// Compiles `count` named entry points of MSL `source` (sharing the in-process MTLLibrary LRU cache)
+// into `out`, backed by one `compute-<kind>-*.metallib` binary archive.
+bool bs_metal_compile_pipelines(NSString *source,
+                                const char *kind,
+                                NSString *const *names,
+                                size_t count,
+                                id<MTLComputePipelineState> __strong *out,
+                                char *err_buf, size_t err_cap);
+
+typedef enum {
+    BsMetalCompileOk = 0,
+    BsMetalCompileNoDevice,
+    BsMetalCompileBadSource,
+    BsMetalCompileNoEntry,
+    BsMetalCompileBadPipeline,
+} BsMetalCompileStatus;
+
+// Compiles one compute kernel with reflection options, backed by `compute-<kind>-*.metallib` and
+// skipping newLibraryWithSource: on warm hits. Returns a status so callers keep exact diagnostics.
+BsMetalCompileStatus bs_metal_compile_pipeline_reflected(
+    NSString *source,
+    const char *kind,
+    NSString *fn_name,
+    MTLPipelineOption pipe_opts,
+    id<MTLComputePipelineState> __strong *out_pso,
+    MTLComputePipelineReflection *__strong *out_ref,
+    NSError **out_err);
+
+// Compiles a render pipeline whose attachment/blend state is already filled in `desc` (this call
+// populates `vertexFunction` and `fragmentFunction`), backed by `render-<kind>-*.metallib` and
+// skipping newLibraryWithSource: on warm hits. When `options` is nil, cold misses share the LRU.
+id<MTLRenderPipelineState> bs_metal_compile_render_pipeline(
+    id<MTLDevice> device,
+    NSString *source,
+    MTLCompileOptions *options,
+    const char *kind,
+    NSString *vs_name,
+    NSString *fs_name,
+    MTLRenderPipelineDescriptor *desc,
+    char *err_buf, size_t err_cap);
+
 // A compute or blit encoder on `cb`, or nil with "failed creating the `what` ... encoder" in
 // `err_buf`. Metal hands back nil for a command buffer it cannot encode into, and messaging nil
 // is a silent no-op, so every pass takes its encoders from here and fails loudly instead of
@@ -36,6 +172,7 @@ id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString
 id<MTLComputeCommandEncoder> bs_metal_compute(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 id<MTLBlitCommandEncoder> bs_metal_blit(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 id<MTLAccelerationStructureCommandEncoder> bs_metal_accel(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
+bool bs_metal_fault_pending(void);
 
 // Dispatches `w x h` threads in 16 x 16 groups and ends `ce`. False, with nothing encoded, when
 // `ce` is nil.

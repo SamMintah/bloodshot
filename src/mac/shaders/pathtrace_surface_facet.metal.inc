@@ -33,10 +33,26 @@ struct Surface {
     float2 tissue, strand;
     MaskCoord mask;
     float coat;
-    float weft;      // signed anisotropy when this hit lies on a weft yarn, else 0
+    float weft;      // signed weft anisotropy (pure weft when weftShare == 0, else mixture partner)
     float coatWiden; // share of the coat's alpha^2 that comes from relief it has in common with the base
     float3 swatch;   // the cloth's even colour over the colour of the yarn that was hit
+    float weftShare; // 1 - warp coverage in (0, 1) for deterministic two-lobe weave, else 0
+    float weftRough; // weft yarn roughness when weftShare > 0
+    float err;       // world-space normal rounding bound for wide triangles (0 for spheres/fibers)
 };
+// Keep a spawned ray origin past a wide triangle's float32 rounding bound (|v| >> |p|).
+inline float3 ray_origin_err(float3 p, float3 n, float err) {
+    float3 q = ray_origin(p, n);
+    return (!has_wide_tri || dot(q - p, n) >= err) ? q : ray_origin(p + n * err, n);
+}
+// World-space normal error bound for barycentric reconstruction and plane-t on
+// large triangles whose vertices sit far from the hit point (32 * 2^-24 = 2^-19).
+// Matches tri_pos_err in src/linux/trace/surface.c; axis-aligned faces keep 0.
+inline float tri_pos_err(float3x3 basis, float3 p0, float3 p1, float3 p2, float3 g) {
+    float3 span = max(abs(p0), max(abs(p1), abs(p2)));
+    float3 werr = abs(basis[0]) * span.x + abs(basis[1]) * span.y + abs(basis[2]) * span.z;
+    return 0x1p-19f * dot(abs(g), werr);
+}
 // GGX slopes have variance alpha^2/2 per axis, so averaging away a slope
 // variance s2 leaves alpha^2 + 2*s2 (Olano and Baker, LEAN mapping).
 inline float widen_rough(float rough,float widen) { return sqrt(sqrt(min(1.f,sq(rough*rough)+widen))); }
@@ -55,7 +71,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
                     float2 bc, float time) {
     Vertex a=mesh[ix[0]], b=mesh[ix[1]], c=mesh[ix[2]];
     float consumed=0;
-#if MOVING == 2
+#if DEFORMING
     // The BLAS and the material must see the same surface. The end pose
     // follows the first; UVs are material coordinates, shared by both.
     if (o.span.y & kBsTwoPoses) {
@@ -74,7 +90,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
     float3 n = normalize(o.nx.xyz*l.x+o.ny.xyz*l.y+o.nz.xyz*l.z);
     float3x3 basis=object_basis(o,time);
 #if MOVING
-    if (o.closeOrigin.w>0) {
+    if (has_instance_motion && o.closeOrigin.w>0) {
         float3x3 cof=float3x3(cross(basis[1],basis[2]),cross(basis[2],basis[0]),cross(basis[0],basis[1]));
         n=normalize(cof*l)*copysign(1.f,dot(basis[0],cof[0]));
     }
@@ -89,7 +105,7 @@ Facet surface_facet(device const Object &o, device const Vertex *mesh, device co
 inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh,
                                device const uint *ix, float2 bc, float time) {
     float3 p0=float3(mesh[ix[0]].p), p1=float3(mesh[ix[1]].p), p2=float3(mesh[ix[2]].p);
-#if MOVING == 2
+#if DEFORMING
     if (o.span.y & kBsTwoPoses) {
         device const Vertex *end=mesh+(o.span.y & kBsCountMask);
         p0=mix(p0,float3(end[ix[0]].p),time);
@@ -100,11 +116,116 @@ inline float3 triangle_hit_pos(device const Object &o, device const Vertex *mesh
     float3 lp=(1.f-bc.x-bc.y)*p0+bc.x*p1+bc.y*p2;
     float3 org=o.origin.xyz;
 #if MOVING
-    if (o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
+    if (has_instance_motion && o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
 #endif
     return object_basis(o,time)*lp+org;
 }
-#if MOVING == 2
+// MetalRT's fixed-function intersector can report a small positive distance for
+// a triangle at or behind the ray origin when the ray's dominant axis runs
+// along a wide, high-aspect-ratio triangle (sheared-z cancellation, e.g. a
+// 200 x 0.12 cyclorama strip). Verify the hit against the plane of the two
+// shortest edges anchored at their shared vertex (mirrors tri_plane_t in
+// src/linux/trace/packet4.h) without inflating the ray-origin offset.
+inline bool tri_hit_behind(device const Object &o, device const Vertex *vertices,
+                           device const uint *indices, uint prim,
+                           float3 origin, float3 dir, float time) {
+    if (!vertices || !indices) return false;
+    device const Vertex *mesh = vertices + o.span.x;
+    device const uint *ix = indices + o.span.z + 3u * prim;
+    float3 p0 = float3(mesh[ix[0]].p), p1 = float3(mesh[ix[1]].p), p2 = float3(mesh[ix[2]].p);
+#if DEFORMING
+    if (o.span.y & kBsTwoPoses) {
+        device const Vertex *end = mesh + (o.span.y & kBsCountMask);
+        p0 = mix(p0, float3(end[ix[0]].p), time);
+        p1 = mix(p1, float3(end[ix[1]].p), time);
+        p2 = mix(p2, float3(end[ix[2]].p), time);
+    }
+#endif
+    float3x3 basis = object_basis(o, time);
+    float3 e0 = basis * (p1 - p0), e1 = basis * (p2 - p1), e2 = basis * (p0 - p2);
+    float l0 = dot(e0, e0), l1 = dot(e1, e1), l2 = dot(e2, e2);
+    float3 ng, ap;
+    if (l0 >= l1 && l0 >= l2) { ng = cross(e1, e2); ap = p2; }
+    else if (l1 >= l2) { ng = cross(e2, e0); ap = p0; }
+    else { ng = cross(e0, e1); ap = p1; }
+    float3 org = o.origin.xyz;
+#if MOVING
+    if (has_instance_motion && o.closeOrigin.w > 0) org = mix(org, o.closeOrigin.xyz, time);
+#endif
+    float3 rel = basis * ap + (org - origin);
+    float dn = dot(dir, ng), num = dot(rel, ng);
+    if (!(abs(dn) >= 1e-30f && abs(dn) < 1e30f && abs(num) < 1e30f)) return false;
+    return num == 0.f || (num < 0.f) != (dn < 0.f);
+}
+inline float next_ray_t(float t) {
+    return t < 0x1p-126f ? 0x1p-126f : as_type<float>(as_type<uint>(t) + 1u);
+}
+inline bool may_be_behind(Coverage cov, float dist) {
+    return has_wide_tri && (!(cov.behindBound > 0.f) || dist <= cov.behindBound);
+}
+template <typename T, typename Q, typename H>
+inline H skip_behind_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    [[unroll(1)]] for (uint k = 0u; k < 8u && h.type == intersection_type::triangle; ++k) {
+        if (!may_be_behind(s.coverage, h.distance)) break;
+        if (!tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
+                            s.coverage.indices, h.primitive_id,
+                            r.origin, r.direction, time)) break;
+        if (!(h.distance < r.max_distance)) { h.type = intersection_type::none; break; }
+        r.min_distance = next_ray_t(h.distance);
+        if (r.min_distance > r.max_distance) { h.type = intersection_type::none; break; }
+        h = visible_hit(q, r, s, mask, time);
+    }
+    return h;
+}
+template <typename T, typename Q>
+inline auto forward_visible_hit(Q q, ray r, RayScene<T> s, uint mask, float time) {
+    auto h = visible_hit(q, r, s, mask, time);
+    if (h.type == intersection_type::triangle && may_be_behind(s.coverage, h.distance))
+        return skip_behind_visible_hit(q, r, s, mask, time, h);
+    return h;
+}
+// When an any-hit query returns a triangle behind the ray origin, re-query
+// closest-hit from the original min_distance so a real occluder closer than
+// the spurious hardware distance is never skipped.
+template <typename T, typename Q, typename H>
+inline bool confirm_any_hit_slow(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    if (!tri_hit_behind(s.objects[h.instance_id], s.coverage.vertices,
+                        s.coverage.indices, h.primitive_id,
+                        r.origin, r.direction, time)) return true;
+    q.accept_any_intersection(false);
+    return forward_visible_hit(q, r, s, mask, time).type != intersection_type::none;
+}
+template <typename T, typename Q, typename H>
+inline bool confirm_any_hit(Q q, ray r, RayScene<T> s, uint mask, float time, H h) {
+    if (h.type == intersection_type::none) return false;
+    if (h.type != intersection_type::triangle || !may_be_behind(s.coverage, h.distance)) return true;
+    return confirm_any_hit_slow(q, r, s, mask, time, h);
+}
+inline PathHit skip_behind_first_hit(World world, device const Object *objects, TieTable order,
+                                                        ray r, uint mask, float time, PathHit h) {
+    [[unroll(1)]] for (uint k = 0u; k < 8u && h.instance_id != ~0u; ++k) {
+        if (!may_be_behind(world.coverage, h.distance)) break;
+#if SPECIALIZE
+        if (has_spheres && sphere_is_hit(world.spheres, h.instance_id)) break;
+#endif
+        if (!tri_hit_behind(objects[h.instance_id], world.coverage.vertices,
+                            world.coverage.indices, h.primitive_id,
+                            r.origin, r.direction, time)) break;
+        if (!(h.distance < r.max_distance)) return PathHit{~0u, 0, 0, float2(0)};
+        r.min_distance = next_ray_t(h.distance);
+        if (r.min_distance > r.max_distance) return PathHit{~0u, 0, 0, float2(0)};
+        h = first_hit(world, objects, order, r, mask, time);
+    }
+    return h;
+}
+inline PathHit forward_first_hit(World world, device const Object *objects, TieTable order,
+                                 ray r, uint mask, float time) {
+    PathHit h = first_hit(world, objects, order, r, mask, time);
+    if (h.instance_id != ~0u && may_be_behind(world.coverage, h.distance))
+        return skip_behind_first_hit(world, objects, order, r, mask, time, h);
+    return h;
+}
+#if DEFORMING
 // A comb ring has three transported radial normals and a seam duplicate.
 // Recover the knot tangent from two spokes, independent of which face
 // was hit. Interpolate those tangents rather than the triangle's UV slope.
@@ -116,11 +237,12 @@ float3 comb_axis(device const Vertex *mesh,uint index,uint count,float time) {
     return cross(a,b);
 }
 #endif
-// `yarn` in [0, 1) picks the thread a woven hit lies on; a caller without a number to spare gets the
-// even blend of both.
+// `yarn` is retained for caller compatibility; woven hits at intermediate filtered coverage
+// evaluate both crossing yarn lobes deterministically instead of flipping a coin per ray.
 Surface filtered_surface(device const Object &o, device const Vertex *mesh, device const uint *ix,
                          device const MapBank &bank, float2 bc, float3 view, float time, float pitch, Footprint foot,
                          bool allowPom, float yarn=-1.f) {
+    (void)yarn;
     Facet hit=surface_facet(o,mesh,ix,bc,time);
     Vertex a=hit.a, b=hit.b, c=hit.c;
     float consumed=hit.consumed;
@@ -154,7 +276,10 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         device const Vertex *paint=mesh+offset;
         Vertex u=paint[ix[0]], v=paint[ix[1]], w=paint[ix[2]];
         base*=float3(u.p)+(float3(v.p)-float3(u.p))*bc.x+(float3(w.p)-float3(u.p))*bc.y;
-        paintDelta=u.uv+(v.uv-u.uv)*bc.x+(w.uv-u.uv)*bc.y;
+        float2 du0=float2(u.uv.x,paint_metallic_delta(u.uv.y));
+        float2 dv0=float2(v.uv.x,paint_metallic_delta(v.uv.y));
+        float2 dw0=float2(w.uv.x,paint_metallic_delta(w.uv.y));
+        paintDelta=du0+(dv0-du0)*bc.x+(dw0-du0)*bc.y;
         if (has_procedural && (o.finish.y>0 || o.detail.w>0 || (has_mat_ext && (extBits & kExtWear)))) {
             float3 du=float3(v.n)-float3(u.n), dv=float3(w.n)-float3(u.n);
             source=float3(u.n)+du*bc.x+dv*bc.y;
@@ -185,7 +310,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     bool inset=survey && o.lamp.y>0;
     bool hasAux=inst && (o.aux_maps.x>0 || o.aux_maps.y>0);
     bool hasExt=has_mat_ext && ext && (extBits!=0u || ext->weave_warp!=0u);
-    float aa=has_mat_ext && ext ? ext->specular_aa : 0.f, weft=0.f;
+    float aa=has_mat_ext && ext ? ext->specular_aa : 0.f, weft=0.f, weftShare=0.f, weftRough=rough;
     float coatWiden=0.f;
     float3 swatch=1.f;
     bool useTri=has_mat_ext && ext && (ext->weather_flags & kWeatherTriplanar)!=0u;
@@ -196,7 +321,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             float3 lp=float3(a.p)+(float3(b.p)-float3(a.p))*bc.x+(float3(c.p)-float3(a.p))*bc.y;
             float3 org=o.origin.xyz;
 #if MOVING
-            if (o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
+            if (has_instance_motion && o.closeOrigin.w>0) org=mix(org,o.closeOrigin.xyz,time);
 #endif
             triP=org+basis*lp;
         }
@@ -222,16 +347,20 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             if (hasExt) mc.tex=tex;
         }
         if (has_mat_ext && ext && ext->weave_warp!=0u) {
-            // Picking one yarn per path vertex by its filtered coverage integrates both anisotropic
-            // lobes with the single-lobe BSDF, its sampler and its energy balance unchanged. It comes
-            // first, so that maps, dirt, soot and water land on both yarns alike.
+            // Blend both crossing yarn lobes deterministically at intermediate filtered coverage
+            // (sampled with exact MIS in scatter/evaluate) to remove subpixel per-ray speckle while
+            // keeping pure warp/weft hits single-lobe. Runs first so maps and relief hit both.
             float4 finish=unpack_unorm4x8_to_float(ext->weft_finish);
             float cover=saturate(mask_sample1(bank,ext->weave_warp,mc));
-            float3 even=mix(finish.rgb,float3(1),cover), dye=1.f;
-            if (yarn<0.f) { dye=even; rough=mix(finish.a,rough,cover); }
-            else if (yarn>=cover) { dye=finish.rgb; rough=finish.a; weft=-max(ext->weft_anisotropy,1e-6f); }
-            base*=dye;
-            swatch=even/max(dye,float3(1e-3f));
+            if (cover<=1e-5f) {
+                base*=finish.rgb; rough=finish.a; weft=-max(ext->weft_anisotropy,1e-6f);
+            } else if (cover<1.f-1e-5f) {
+                base*=mix(finish.rgb,float3(1.f),cover);
+                weft=-max(ext->weft_anisotropy,1e-6f);
+                weftShare=1.f-cover;
+                weftRough=finish.a;
+            }
+            swatch=1.f;
         }
         if (o.maps.x>0) base*=useTri ? triplanar_map(bank,o.maps.x,triP,n,triScale,pitch,true)
                                      : image_map(bank,o.maps.x,tex,true);
@@ -239,17 +368,21 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             float3 finishMap=useTri ? triplanar_map(bank,o.maps.z,triP,n,triScale,pitch,false)
                                     : image_map(bank,o.maps.z,tex,false);
             rough*=finishMap.r;
+            if (has_mat_ext && weftShare>0.f) weftRough*=finishMap.r;
             tissue=finishMap.gb;
         }
         if (hasExt && (extBits & kExtSubsurface)) {
             // Explicit subsurface mask overrides the legacy roughness_map.g/.b piggyback.
             tissue=float2(saturate(mask_sample1(bank,ext->subsurface,mc)),0.f);
         }
+        float ormAo=0.f;
         if (o.pbr.x>0) {
-            float2 orm=(useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
-                               : image_map(bank,o.pbr.x,tex,false)).gb;
-            rough*=orm.x;
-            metallic*=orm.y;
+            float3 orm=useTri ? triplanar_map(bank,o.pbr.x,triP,n,triScale,pitch,false)
+                              : image_map(bank,o.pbr.x,tex,false);
+            ormAo=orm.r;
+            rough*=orm.g;
+            if (has_mat_ext && weftShare>0.f) weftRough*=orm.g;
+            metallic*=orm.b;
         }
         if (o.pbr.y>0) emission*=useTri ? triplanar_map(bank,o.pbr.y,triP,n,triScale,pitch,true)
                                         : image_map(bank,o.pbr.y,tex,true);
@@ -260,8 +393,9 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         if (inst && o.aux_maps.y>0) {
             float aoStr=saturate(o.spec_tint.w);
             if (hasExt && (extBits & kExtAoStrength)) aoStr=saturate(mask_apply1(bank,ext->ao_strength,aoStr,mc));
-            float aoTex=(useTri ? triplanar_map(bank,o.aux_maps.y,triP,n,triScale,pitch,false)
-                                : image_map(bank,o.aux_maps.y,tex,false)).r;
+            float aoTex=o.aux_maps.y==o.pbr.x ? ormAo
+                        : (useTri ? triplanar_map(bank,o.aux_maps.y,triP,n,triScale,pitch,false)
+                                  : image_map(bank,o.aux_maps.y,tex,false)).r;
             ao=mix(1.f,saturate(aoTex),aoStr);
         }
         if (hasExt) {
@@ -276,6 +410,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     }
     if (painted && (paintDelta.x!=0.f || paintDelta.y!=0.f)) {
         rough=saturate(rough+paintDelta.x);
+        if (has_mat_ext && weftShare>0.f) weftRough=saturate(weftRough+paintDelta.x);
         metallic=saturate(metallic+paintDelta.y);
     }
     if (has_thermal && o.closeX.w==4 && (o.span.y&kBsTwoPoses)) {
@@ -284,6 +419,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
         base*=mix(float3(1),float3(1.49f,.532f,.169f),dry);
         base=mix(base,float3(.012f,.007f,.004f),charred);
         rough=mix(rough,.945f,dry);
+        if (has_mat_ext && weftShare>0.f) weftRough=mix(weftRough,.945f,dry);
         // Just the thin bright edge of a crumbling leaf.
         emission+=float3(1.79f,.217f,.012f)*smoothstep(.47f,.62f,consumed)
                      *(1-smoothstep(.63f,.967f,consumed));
@@ -291,7 +427,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
     Frame f = tangent_frame(basis,n,a,b,c);
     if (has_fiber && o.finish.w==0 && o.cone.w==6) {
         if (o.lamp.x==0 && (o.cone.z==3 || o.cone.z==4)) {
-#if MOVING == 2
+#if DEFORMING
             if (o.span.y&kBsTwoPoses) {
                 uint count=o.span.y&kBsCountMask;
                 float3 first=comb_axis(mesh,ix[0],count,time);
@@ -368,6 +504,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             if (useTri) nlen /= triplanar_kept(n);
             float widen = normal_variance(nlen,effNormStr,aa);
             rough = widen_rough(rough,widen);
+            if (has_mat_ext && weftShare>0.f) weftRough = widen_rough(weftRough,widen);
             if (!(o.scatter.w > 0)) {
                 coatRough = widen_rough(coatRough,widen);
                 coatWiden = sq(sq(coatRough))-sq(sq(baseCoatRough));
@@ -377,6 +514,7 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             float k = min(effNormStr, 1.5f);
             float var = s2*k*k;
             rough = sqrt(saturate(rough*rough + var));
+            if (has_mat_ext && weftShare>0.f) weftRough = sqrt(saturate(weftRough*weftRough + var));
             if (!(o.scatter.w > 0)) coatRough = sqrt(saturate(coatRough*coatRough + var));
         }
     }
@@ -418,3 +556,4 @@ Surface filtered_surface(device const Object &o, device const Vertex *mesh, devi
             delta=mix(delta,smoothNormal*(f.t*slope.x+f.b*slope.y),blend);
         }
     }
+    float weaveRoughPre=rough;

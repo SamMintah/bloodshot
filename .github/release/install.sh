@@ -24,6 +24,7 @@ install_dir=${BLOODSHOT_INSTALL_DIR:-"$HOME/.local/bin"}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 support_dir=$data_home/bloodshot
 receipt=$support_dir/install.json
+linux_libs='libavcodec.so.62 libavformat.so.62 libavutil.so.60 libswresample.so.6 libswscale.so.9'
 
 fail() {
   echo "$1" >&2
@@ -63,18 +64,112 @@ sha_of() {
   fi
 }
 
+stat_field() {
+  gnu_fmt=$1 bsd_fmt=$2 target_path=$3
+  stat -c "$gnu_fmt" -- "$target_path" 2>/dev/null || stat -f "$bsd_fmt" -- "$target_path" 2>/dev/null
+}
+
+# Allow a group-writable directory only when its group is a verified User
+# Private Group (e.g. Ubuntu's default 0775 ~/.local/bin under umask 0002).
+# Fail closed on missing tools, un-enumerated entries, or any ambiguity.
+is_user_private_group() {
+  dir_path=$1
+  uid=$2
+  gid=$(id -g) || return 1
+  user=$(id -un) || return 1
+  dir_gid=$(stat_field %g %g "$dir_path") || return 1
+  dir_group=$(stat_field %G %Sg "$dir_path") || return 1
+  case "$dir_gid" in '' | *[!0-9]*) return 1 ;; esac
+  if [ "$dir_gid" -eq 0 ] || [ "$dir_gid" != "$gid" ]; then return 1; fi
+  if [ -z "$user" ] || [ "$dir_group" != "$user" ]; then return 1; fi
+  case "$user" in *\\* | *:* | *,*) return 1 ;; esac
+  if [ "$dir_gid" != "$uid" ]; then
+    [ -r /etc/group ] || return 1
+    awk -F: -v user="$user" -v gid="$dir_gid" '
+      $1 == user && $3 == gid { found = 1 }
+      END { exit !found }
+    ' /etc/group || return 1
+  fi
+  command -v getent >/dev/null 2>&1 || return 1
+  group_entry=$(getent group "$dir_gid" 2>/dev/null) || return 1
+  printf '%s\n' "$group_entry" | awk -F: -v user="$user" -v gid="$dir_gid" '
+    {
+      lines++
+      if (NF != 4 || $1 != user || $3 != gid) bad = 1
+      if ($4 != "") {
+        n = split($4, members, ",")
+        for (i = 1; i <= n; i++) if (members[i] != user) bad = 1
+      }
+    }
+    END { exit (lines != 1 || bad) }
+  ' || return 1
+  passwd_entries=$(getent passwd 2>/dev/null) || return 1
+  printf '%s\n' "$passwd_entries" | awk -F: -v user="$user" -v gid="$dir_gid" '
+    NF >= 4 && $4 == gid && $1 != user { bad = 1 }
+    NF >= 4 && $1 == user && $4 == gid { self = 1 }
+    END { exit (bad || !self) }
+  ' || return 1
+}
+
+check_user_directory() {
+  path=$1
+  hint=${2:-}
+  or_hint=
+  if [ -n "$hint" ]; then or_hint=" or set $hint"; fi
+  if [ -L "$path" ]; then
+    fail "Refusing directory symlink: $path"
+  fi
+  if [ ! -d "$path" ]; then
+    fail "Bloodshot requires a directory: $path"
+  fi
+  dir_uid=$(stat_field %u %u "$path") || fail "Could not inspect directory owner: $path"
+  uid=$(id -u) || fail "Could not determine current user ID."
+  case "$dir_uid" in '' | *[!0-9]*) fail "Could not inspect directory owner: $path" ;; esac
+  if [ "$dir_uid" != "$uid" ]; then
+    fail "Bloodshot requires a user-owned directory: $path"
+  fi
+  raw_mode=$(stat_field %a %Lp "$path") || fail "Could not inspect directory permissions: $path"
+  case "$raw_mode" in '' | *[!0-7]*) fail "Could not inspect directory permissions: $path" ;; esac
+  while [ "${#raw_mode}" -gt 3 ]; do raw_mode=${raw_mode#?}; done
+  mode=$((0$raw_mode))
+  if [ "$((mode & 0002))" -ne 0 ]; then
+    fail "Bloodshot refuses a world-writable directory: $path (run: chmod o-w \"$path\"$or_hint)"
+  fi
+  if [ "$((mode & 0020))" -ne 0 ] && ! is_user_private_group "$path" "$uid"; then
+    fail "Bloodshot refuses a group-writable directory: $path (run: chmod g-w \"$path\"$or_hint)"
+  fi
+}
+
 safe_user_directory() {
   path=$1
+  hint=${2:-}
   if [ -L "$path" ]; then
     fail "Refusing directory symlink: $path"
   fi
   mkdir -p "$path"
-  if [ "$(stat -c %u "$path" 2>/dev/null || stat -f %u "$path")" != "$(id -u)" ]; then
-    fail "Bloodshot requires a user-owned directory: $path"
-  fi
-  if find "$path" -maxdepth 0 -perm /022 -print -quit 2>/dev/null | grep -q .; then
-    fail "Bloodshot refuses a group- or world-writable directory: $path"
-  fi
+  check_user_directory "$path" "$hint"
+}
+
+# Place bundled Linux shared libraries in ../lib/bloodshot when installing into
+# a bin/ directory whose parent is owned by the current user (keeping
+# ~/.local/bin clean), otherwise in <install_root>/lib. Both match the binary's
+# DT_RUNPATH ($ORIGIN/lib:$ORIGIN/../lib/bloodshot).
+resolve_lib_dir() {
+  root_dir=$1
+  case "$root_dir" in
+    */bin)
+      parent_dir=${root_dir%/bin}
+      if [ -n "$parent_dir" ] && [ -d "$parent_dir" ] && [ ! -L "$parent_dir" ]; then
+        parent_uid=$(stat_field %u %u "$parent_dir" 2>/dev/null || true)
+        cur_uid=$(id -u 2>/dev/null || true)
+        if [ -n "$parent_uid" ] && [ "$parent_uid" = "$cur_uid" ]; then
+          printf '%s/lib/bloodshot\n' "$parent_dir"
+          return 0
+        fi
+      fi
+      ;;
+  esac
+  printf '%s/lib\n' "$root_dir"
 }
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -87,9 +182,18 @@ case "${1:-install}" in
     if [ -f "$receipt" ]; then
       root=$(jq -r '.root // empty' "$receipt" 2>/dev/null || true)
       if [ -n "$root" ] && [ "$root" = "$(CDPATH='' cd -- "$install_dir" 2>/dev/null && pwd -P)" ]; then
-        rm -f "$install_dir/bloodshot"
+        rm -f "$root/bloodshot"
+        if [ "$(uname -s)" = Linux ]; then
+          lib_dir=$(resolve_lib_dir "$root")
+          if [ -d "$lib_dir" ] && [ ! -L "$lib_dir" ]; then
+            for lib in $linux_libs; do
+              rm -f "$lib_dir/$lib"
+            done
+            rmdir "$lib_dir" 2>/dev/null || true
+          fi
+        fi
       fi
-      rm -f "$receipt"
+      rm -f "$support_dir/FFmpeg-LICENSE.txt" "$receipt"
       rmdir "$support_dir" 2>/dev/null || true
       echo "Removed Bloodshot."
     else
@@ -115,10 +219,18 @@ for command in curl jq tar; do require "$command"; done
 if [ "$os" = linux ]; then require openssl; else require codesign; fi
 if [ -z "$channel" ]; then channel=stable; fi
 
+if [ -e "$install_dir" ] || [ -L "$install_dir" ]; then
+  check_user_directory "$install_dir" "BLOODSHOT_INSTALL_DIR"
+fi
+if [ -e "$support_dir" ] || [ -L "$support_dir" ]; then
+  check_user_directory "$support_dir" "XDG_DATA_HOME"
+fi
+
 temporary=$(mktemp -d)
 cleanup() {
   rm -rf "$temporary"
   if [ -n "${install_stage:-}" ]; then rm -rf "$install_stage"; fi
+  if [ -n "${lib_stage:-}" ]; then rm -rf "$lib_stage"; fi
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -163,8 +275,25 @@ if [ "$os" = linux ]; then
 fi
 
 mkdir -p "$temporary/extract"
-tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$temporary/extract" -- bloodshot \
-  || fail "Could not extract Bloodshot $version."
+if [ "$os" = linux ]; then
+  set -- bloodshot FFmpeg-LICENSE.txt
+  for lib in $linux_libs; do
+    set -- "$@" "lib/$lib"
+  done
+  tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$temporary/extract" -- "$@" \
+    || fail "Could not extract Bloodshot $version."
+  [ -d "$temporary/extract/lib" ] && [ ! -L "$temporary/extract/lib" ] \
+    || fail "Extracted lib is not a regular directory."
+  for lib in $linux_libs; do
+    [ -f "$temporary/extract/lib/$lib" ] && [ ! -L "$temporary/extract/lib/$lib" ] \
+      || fail "Extracted lib/$lib is not a regular file."
+  done
+  [ -f "$temporary/extract/FFmpeg-LICENSE.txt" ] && [ ! -L "$temporary/extract/FFmpeg-LICENSE.txt" ] \
+    || fail "Extracted FFmpeg-LICENSE.txt is not a regular file."
+else
+  tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$temporary/extract" -- bloodshot \
+    || fail "Could not extract Bloodshot $version."
+fi
 staged="$temporary/extract/bloodshot"
 [ -f "$staged" ] && [ ! -L "$staged" ] || fail "Extracted bloodshot is not a regular file."
 if [ "$os" = macos ]; then
@@ -172,8 +301,27 @@ if [ "$os" = macos ]; then
     || fail "macOS code signature did not verify; refusing to install it."
 fi
 
-safe_user_directory "$install_dir"
+safe_user_directory "$install_dir" "BLOODSHOT_INSTALL_DIR"
 install_root=$(CDPATH='' cd -- "$install_dir" && pwd -P)
+if [ "$os" = linux ]; then
+  lib_dir=$(resolve_lib_dir "$install_root")
+  case "$lib_dir" in
+    */lib/bloodshot)
+      safe_user_directory "${lib_dir%/lib/bloodshot}/lib" "BLOODSHOT_INSTALL_DIR"
+      ;;
+  esac
+  safe_user_directory "$lib_dir" "BLOODSHOT_INSTALL_DIR"
+  lib_stage=$(mktemp -d "$lib_dir/.bloodshot-install.XXXXXX")
+  for lib in $linux_libs; do
+    cp "$temporary/extract/lib/$lib" "$lib_stage/$lib"
+    chmod 755 "$lib_stage/$lib"
+  done
+  for lib in $linux_libs; do
+    mv -f "$lib_stage/$lib" "$lib_dir/$lib"
+  done
+  rm -rf "$lib_stage"
+  lib_stage=
+fi
 install_stage=$(mktemp -d "$install_root/.bloodshot-install.XXXXXX")
 cp "$staged" "$install_stage/bloodshot"
 chmod 755 "$install_stage/bloodshot"
@@ -181,7 +329,12 @@ mv -f "$install_stage/bloodshot" "$install_root/bloodshot"
 rm -rf "$install_stage"
 install_stage=
 
-safe_user_directory "$support_dir"
+safe_user_directory "$support_dir" "XDG_DATA_HOME"
+if [ "$os" = linux ]; then
+  cp "$temporary/extract/FFmpeg-LICENSE.txt" "$temporary/FFmpeg-LICENSE.txt"
+  chmod 644 "$temporary/FFmpeg-LICENSE.txt"
+  mv -f "$temporary/FFmpeg-LICENSE.txt" "$support_dir/FFmpeg-LICENSE.txt"
+fi
 jq -n --arg channel "$channel" --arg root "$install_root" \
   '{app: "bloodshot", artifact: "cli", channel: $channel, method: "direct", root: $root}' \
   > "$temporary/install.json"

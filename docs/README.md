@@ -19,7 +19,7 @@ for the filmmaking guide and examples.
   computes frames, mixes and verdicts from data, a host that drives the GPU and the encoder, and
   films at the edge. The compiler order is checked, tests included.
 - **A Metal frame pipeline.** Vector and text from `Stage`, procedural shader stamps and lit
-  `Surface` materials, After Effects style pre-comp layers, the MacroLens tilt and bokeh, an 8x
+  `Surface` materials, After Effects style pre-comp layers, the MacroLens tilt and bokeh, an adaptive 1–16 tap
   Hann shutter in linear light, a `CinemaGrade` film look, then hardware H.264, HEVC or ProRes.
 - **Sound computed like picture.** Recorded one-shots, a synth and a cinema audio rack through a
   three-bus mix (`voice`, `music`, `foley`), mastered to a BS.1770-4 loudness target under a true-peak limiter.
@@ -37,7 +37,7 @@ for the filmmaking guide and examples.
 | Materials and light | `Surface`, `ShaderKind` (`OpticalBeam`, `HatchSpan`, `InkWater`), `ImageSpec.sf_symbol` | [`src/shading/stamps/`](../src/shading/stamps/), [`src/stage/`](../src/stage/) |
 | Compositing | `Stage.layer_begin` / `layer_end` with a `LayerTransform`, `Scene.cuts` | [`src/stage/layer/transform.blood`](../src/stage/layer/transform.blood) |
 | Film look | `CinemaGrade` (`apple_dark`, `crimson_halation`, `editorial_print`) | [`src/shading/grade/cinema.blood`](../src/shading/grade/cinema.blood) |
-| Sound | `sfx.SfxTrack`, `SampleKit`, `FoleyLevel`, the cinema audio rack, `MixGraph` | `pkg/sfx/`, [`src/audio/`](../src/audio/) |
+| Sound | `audio.sfx.Track`, `SampleKit`, the cinema audio rack, `MixGraph` | `pkg/audio/sfx/`, [`src/audio/`](../src/audio/) |
 | Screen-life | macOS chrome, menus, cursors, terminal, charts, annotation, `TokenStream`, `CodeDiff` | [`src/stage/kit/`](../src/stage/kit/) |
 
 Each file opens with a `///` header that states its contract; that header is the reference.
@@ -48,7 +48,7 @@ Each file opens with a `///` header that states its contract; that header is the
 src/
   core/ geometry/ shading/ scene/      core batch: time, math, meshes/SDFs, materials/grade/stamps, 3D scene
   character/                           core batch: rigs, solvers, motion, skinning, evaluation
-  sim/ stage/ audio/ edit/             scene batch: solvers, 2D/2.5D stage, sound, NLE editing
+  sim/ stage/ audio/ edit/             scene batch (sim/{fracture,pyro,organic}, stage/layer sit in core)
   verify/                              the CPU pre-render verifier, measurement, and QA
   host/ project/                       capture, shutter, encoders, viewer, GPU tests, project editor
   cli/                                 standalone bloodshot CLI, viewer, and helper entry points

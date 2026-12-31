@@ -97,270 +97,6 @@ priv fn proj_rf_chroma(project: PJson, media: [ProjMediaMetadata]) -> str fails 
     "420"
 }
 
-priv fn proj_rf_ffv1_ms(step: Rational, i: i64) -> i64 {
-    let num = 2 * i * step.num + step.den
-    let den = 2 * step.den
-    num.div_floor(den)
-}
-
-priv fn proj_rf_strip_underscores(s: str) -> str {
-    let start: u64 = 0
-    let end = s.len()
-    while start < end && s.byte(start) == '_' { start += 1 }
-    while end > start && s.byte(end - 1) == '_' { end -= 1 }
-    s[start..end].clone()
-}
-
-/// Exact `render._quantized_ffv1`: prove a complete zero-origin picture grid.
-priv fn proj_rf_quantized_ffv1(item: ProjMediaMetadata, rate: Rational) -> bool
-    needs { std.sys.Fs, std.sys.Process } {
-    if item.audio || !proj_ascii_lower(item.path).ends_with(".mkv") { return false }
-    let declared = match proj_rf_rat_parse(item.rate) {
-        .Some(r) => r,
-        .None => return false
-    }
-    if rat_le(declared, rat_zero()) { return false }
-    let nominal = match proj_rf_rat_parse(pjson_get_str(item.json, "nominal_rate") ?? "") {
-        .Some(r) => r,
-        .None => return false
-    }
-    if !rat_eq(declared, nominal) { return false }
-    let period0 = match proj_rf_rat_div_o(rat_one(), declared) {
-        .Some(r) => r,
-        .None => return false
-    }
-    let round_rate = rat_round(rate)
-    let ntsc = match proj_rf_rat_new_o(1001, 1000 * round_rate) {
-        .Some(r) => r,
-        .None => return false
-    }
-    let limited = match proj_rf_rat_limit_o(ntsc, 30_000) {
-        .Some(r) => r,
-        .None => return false
-    }
-    let period = period0
-    if rat_eq(period, limited) { period = ntsc }
-    if !rat_eq(rate, declared) {
-        let product = match proj_rf_rat_mul_o(rate, period) {
-            .Some(r) => r,
-            .None => return false
-        }
-        if !rat_eq(product, rat_one()) { return false }
-    }
-    let step = match proj_rf_rat_mul_o(period, rat_from_i64(1000)) {
-        .Some(r) => r,
-        .None => return false
-    }
-    let duration = match proj_rf_rat_parse(item.seconds) {
-        .Some(r) => r,
-        .None => return false
-    }
-    let count_r = match proj_rf_rat_mul_o(duration, rate) {
-        .Some(r) => r,
-        .None => return false
-    }
-    let count = rat_floor(count_r)
-    if step.den == 1 || !(step.den <= count && count <= 16_384) { return false }
-    let ms_count = proj_rf_ffv1_ms(step, count)
-    let dur_ms = match proj_rf_rat_mul_o(duration, rat_from_i64(1000)) {
-        .Some(r) => r,
-        .None => return false
-    }
-    if !rat_eq(rat_from_i64(ms_count), dur_ms) && !rat_eq(count_r, rat_from_i64(count)) { return false }
-    let st = try { std.sys.Fs.stat(item.path)? } catch {
-        std.sys.IoError { .. } => return false
-    }
-    if st.len > 268_435_456u64 { return false }
-    let cmd = std.sys.command("ffprobe")
-    let fargs: Vec<str> = []
-    proj_rf_push_strs(mut fargs, [
-        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
-        "-read_intervals", "%+#${count + 1}", "-show_entries",
-        "packet=pts,duration,flags:stream=codec_name,time_base,avg_frame_rate,r_frame_rate:format=format_name",
-        "-of", "json", item.path.clone(),
-    ])
-    cmd.args = fargs
-    cmd.timeout_ns = 10_000_000_000u64
-    let ran = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => return false
-    }
-    let ok = ran.status is std.sys.Exit.Code { code: 0u8 }
-    if !ok || ran.stderr.len() > 0 { return false }
-    let data = try { proj_parse_json(ran.stdout)? } catch {
-        ProjError { .. } => return false
-    }
-    let format_v = pjson_get(data, "format") ?? PJson.Null
-    if (pjson_get_str(format_v, "format_name") ?? "") != "matroska,webm" { return false }
-    let streams_v = pjson_get(data, "streams") ?? PJson.Null
-    let .Arr(streams) = streams_v else { return false }
-    if streams.len() != 1u64 { return false }
-    let stream = streams[0]
-    if (pjson_get_str(stream, "codec_name") ?? "") != "ffv1" { return false }
-    if (pjson_get_str(stream, "time_base") ?? "") != "1/1000" { return false }
-    let packets_v = pjson_get(data, "packets") ?? PJson.Null
-    let .Arr(packets) = packets_v else { return false }
-    if packets.len().to_i64() != count { return false }
-    let avg = match proj_pm_json_fraction(pjson_get(stream, "avg_frame_rate") ?? PJson.Null) {
-        .Some(r) => r,
-        .None => return false
-    }
-    let rfr = match proj_pm_json_fraction(pjson_get(stream, "r_frame_rate") ?? PJson.Null) {
-        .Some(r) => r,
-        .None => return false
-    }
-    if !rat_eq(avg, declared) || !rat_eq(rfr, declared) { return false }
-    let step_int = rat_trunc(step)
-    for i in 0..packets.len() {
-        let p = packets[i]
-        if !pjson_eq_py(pjson_get(p, "pts") ?? PJson.Null, PJson.Int(proj_rf_ffv1_ms(step, i.to_i64()))) {
-            return false
-        }
-        if !pjson_eq_py(pjson_get(p, "duration") ?? PJson.Null, PJson.Int(step_int)) {
-            return false
-        }
-        let flags_v = pjson_get(p, "flags") ?? PJson.Null
-        let .Some(flags) = pjson_as_str(flags_v) else { return false }
-        let stripped = proj_rf_strip_underscores(flags)
-        if stripped != "" && stripped != "K" { return false }
-    }
-    true
-}
-
-/// Full-tick bias for streams whose coarse timebase (Matroska/WebM, or any container
-/// using a 1/1000 s timebase) rounds frame timestamps past exact frame boundaries.
-/// Subtracting a rounded-down start PTS from a rounded-up later PTS can overshoot by
-/// up to < 1 tick (e.g. 0.667 ms at 24/30/60 fps); `tb * rate < 1/2` keeps `2 * tb`
-/// strictly below one frame period so `fps=...:round=up` never drops or shifts a frame.
-priv fn quantized_timebase_bias(item: ProjMediaMetadata, rate: Rational) -> Rational {
-    let lower = proj_ascii_lower(item.path)
-    let is_mkv = item.format_name == "matroska,webm"
-        || (item.format_name.len() == 0 && (lower.ends_with(".mkv") || lower.ends_with(".webm")))
-    let tb_s = if item.video_time_base.len() > 0 {
-        item.video_time_base.clone()
-    } else if is_mkv {
-        "1/1000"
-    } else {
-        return rat_zero()
-    }
-    let .Some(tb) = proj_rf_rat_parse(tb_s) else { return rat_zero() }
-    if rat_le(tb, rat_zero()) { return rat_zero() }
-    let .Some(max_tb) = proj_rf_rat_new_o(1, 1000) else { return rat_zero() }
-    if rat_gt(tb, max_tb) { return rat_zero() }
-    if !is_mkv && !rat_eq(tb, max_tb) { return rat_zero() }
-    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return rat_zero() }
-    let .Some(frame_frac) = proj_rf_rat_mul_o(tb, rate) else { return rat_zero() }
-    if !rat_lt(frame_frac, half) { return rat_zero() }
-    let out_inexact = match proj_rf_rat_div_o(rat_one(), frame_frac) {
-        .Some(step) => step.den != 1,
-        .None => false,
-    }
-    let src_inexact = false
-    let src_rate: Option<Rational> = match proj_rf_rat_parse(item.rate) {
-        .Some(r) if rat_gt(r, rat_zero()) => .Some(r),
-        _ => proj_rf_rat_parse(pjson_get_str(item.json, "nominal_rate") ?? ""),
-    }
-    if src_rate is .Some(sr) && rat_gt(sr, rat_zero()) {
-        if proj_rf_rat_mul_o(tb, sr) is .Some(sf) {
-            if proj_rf_rat_div_o(rat_one(), sf) is .Some(step) {
-                src_inexact = step.den != 1
-            }
-        }
-    }
-    if !out_inexact && !src_inexact { return rat_zero() }
-    tb
-}
-
-/// True when `d_ms` (in whole milliseconds) lands strictly past an exact `rate`
-/// frame boundary by less than 1 ms, as happens when 24/30/60 fps PTS (or deltas
-/// from a rounded-down start PTS) are rounded to a 1 ms clock (e.g. 42 or 84 ms at
-/// 24 fps, 34 or 67 ms at 30 fps, 17 or 34 ms at 60 fps).
-priv fn ms_overshoots_boundary(d_ms: i64, rate: Rational) -> bool {
-    if d_ms <= 0 || rate.num <= 0 || rate.den <= 0 { return false }
-    let .Some(t) = proj_rf_rat_new_o(d_ms, 1000) else { return false }
-    let .Some(pos) = proj_rf_rat_mul_o(t, rate) else { return false }
-    let whole = rat_floor(pos)
-    let .Some(frac) = (try { .Some(rat_sub(pos, rat_from_i64(whole))?) } catch { RationalError { .. } => .None }) else {
-        return false
-    }
-    if !rat_gt(frac, rat_zero()) { return false }
-    let .Some(overshoot) = proj_rf_rat_div_o(frac, rate) else { return false }
-    let .Some(one_ms) = proj_rf_rat_new_o(1, 1000) else { return false }
-    rat_lt(overshoot, one_ms)
-}
-
-/// Detect MP4/MOV (or other non-Matroska) clips whose packet PTS were quantized to
-/// whole milliseconds before remuxing into a finer timescale such as 1/16000 or 1/90000.
-priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
-    needs { std.sys.Process } {
-    if item.video_time_base.len() == 0 || item.path.len() == 0 { return false }
-    let .Some(tb) = proj_rf_rat_parse(item.video_time_base) else { return false }
-    if rat_le(tb, rat_zero()) { return false }
-    let .Some(ms) = proj_rf_rat_new_o(1, 1000) else { return false }
-    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return false }
-    let .Some(frame_frac) = proj_rf_rat_mul_o(ms, rate) else { return false }
-    if !rat_lt(frame_frac, half) { return false }
-    let .Some(step) = proj_rf_rat_div_o(rat_one(), frame_frac) else { return false }
-    if step.den == 1 { return false }
-    let .Some(ticks_r) = proj_rf_rat_div_o(ms, tb) else { return false }
-    if ticks_r.den != 1 || ticks_r.num < 1 { return false }
-    let ms_ticks = ticks_r.num
-    let cmd = std.sys.command("ffprobe")
-    cmd.args = [
-        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
-        "-select_streams", "v:0", "-read_intervals", "%+#16",
-        "-show_entries", "packet=pts", "-of", "json", item.path.clone(),
-    ]
-    cmd.timeout_ns = 10_000_000_000u64
-    let ran = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => return false
-    }
-    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 { return false }
-    let data = try { proj_parse_json(ran.stdout)? } catch {
-        ProjError { .. } => return false
-    }
-    let .Arr(packets) = (pjson_get(data, "packets") ?? PJson.Null) else { return false }
-    if packets.len() < 2u64 { return false }
-    let stamps: Vec<i64> = Vec.with_capacity(packets.len())
-    let min_pts: i64 = 0
-    for i in 0..packets.len() {
-        let .Some(pts) = proj_pm_json_int(pjson_get(packets[i], "pts") ?? PJson.Null) else {
-            return false
-        }
-        if i == 0 || pts < min_pts { min_pts = pts }
-        stamps.push(pts)
-    }
-    let any_overshoot = false
-    for pts in stamps {
-        let delta = try { pts.checked_sub(min_pts)? } catch { std.Overflow {} => return false }
-        if delta % ms_ticks != 0 { return false }
-        if !any_overshoot && ms_overshoots_boundary(delta / ms_ticks, rate) {
-            any_overshoot = true
-        }
-    }
-    any_overshoot
-}
-
-/// Shared source-time PTS bias for both FFmpeg and native playback of coarse or
-/// whole-millisecond-quantized video tracks.
-priv fn media_pts_bias(item: ProjMediaMetadata, rate: Rational, mut cache: Map<str, bool>)
-    -> Rational needs { std.sys.Process } {
-    let bias = quantized_timebase_bias(item, rate)
-    if !rat_eq(bias, rat_zero()) { return bias }
-    let vpath = item.path.clone()
-    if !cache.contains(vpath.clone()) {
-        cache.insert(vpath.clone(), has_whole_ms_pts(item, rate))
-    }
-    if cache.lookup(vpath) ?? false { proj_rf_rat_new_o(1, 1000) ?? rat_zero() } else { rat_zero() }
-}
-
-priv fn pts_bias_to_ns(bias: Rational) -> i64 fails { ProjError } {
-    if !rat_gt(bias, rat_zero()) { return 0 }
-    let .Some(ns) = proj_rf_rat_mul_o(bias, rat_from_i64(1_000_000_000)) else {
-        fail proj_failed("rational overflow")
-    }
-    rat_ceil(ns) + 1
-}
-
 /// Convert non-BT.709 or full-range inputs to limited-range BT.709 during `scale`,
 /// leaving already-limited-range BT.709 clips untouched.
 priv fn scale_bt709_suffix(item: ProjMediaMetadata) -> str {
@@ -379,6 +115,46 @@ priv fn scale_bt709_suffix(item: ProjMediaMetadata) -> str {
         else if item.color_range == "tv" { "tv" }
         else { "auto" }
     ":in_color_matrix=${in_mat}:in_range=${in_rng}:out_color_matrix=bt709:out_range=tv"
+}
+
+priv fn colorspace_primaries(raw: str) -> str {
+    match raw {
+        "bt709" | "bt470m" | "bt470bg" | "smpte170m" | "smpte240m" | "film"
+        | "bt2020" | "smpte428" | "smpte431" | "smpte432" | "jedec-p22" | "ebu3213" => raw.clone(),
+        _ => "bt709",
+    }
+}
+
+/// Normalize a video source's `color_transfer` tag for BT.709 SDR rendering, rejecting
+/// unsupported HDR/log transfers instead of silently relabeling them as BT.709.
+priv fn bt709_input_transfer(item: ProjMediaMetadata) -> str fails { ProjError } {
+    if item.still || !item.video { return "bt709" }
+    match item.color_transfer {
+        "" | "unknown" | "unspecified" | "bt709" | "smpte170m"
+        | "bt2020-10" | "bt2020-12" => "bt709",
+        "iec61966-2-1" | "srgb" => "iec61966-2-1",
+        "gamma22" | "bt470m" => "gamma22",
+        "gamma28" | "bt470bg" => "gamma28",
+        "smpte240m" => "smpte240m",
+        "linear" => "linear",
+        "iec61966-2-4" | "xvycc" => "iec61966-2-4",
+        _ => fail proj_problem(
+            "unsupported_color_transfer",
+            item.id,
+            "unsupported color_transfer '${item.color_transfer}' for BT.709 render; convert or tone-map to BT.709 first",
+        ),
+    }
+}
+
+/// Build an FFmpeg `colorspace` filter converting supported non-BT.709 SDR transfers
+/// and primaries to BT.709 after `scale_bt709_suffix` normalizes matrix and range.
+/// Returns `""` only when both transfer and primaries are already BT.709-compatible.
+priv fn bt709_transfer_filter(item: ProjMediaMetadata) -> str fails { ProjError } {
+    if item.still { return "" }
+    let itrc = bt709_input_transfer(item)?
+    let iprim = colorspace_primaries(item.color_primaries)
+    if itrc == "bt709" && iprim == "bt709" { return "" }
+    "colorspace=all=bt709:range=tv:ispace=bt709:irange=tv:iprimaries=${iprim}:itrc=${itrc}"
 }
 
 /// Integer pixel rect covered by the native engine's float32 fitted quad under
@@ -430,6 +206,9 @@ priv struct ProjRfVideoSpec {
     size_h: i64
     direct: bool
     color_suffix: str
+    transfer_filter: str
+    has_alpha: bool
+    pad_index: i64
 }
 
 /// Exact `render._video`: per-picture filter chain and optional overlay, or a direct base.
@@ -484,6 +263,14 @@ priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
         scale_out = "${scale_out}${spec.color_suffix}"
     }
     filters.push(scale_out)
+    let need_even = chroma == "444" && (has_aligned || fit == "stretch")
+    if spec.transfer_filter.len() > 0 && !spec.has_alpha {
+        if need_even {
+            filters.push("format=yuv444p|yuv444p10le|yuv444p12le,pad=ceil(iw/2)*2:ceil(ih/2)*2,${spec.transfer_filter},crop=${dw_s}:${dh_s}:0:0:exact=1")
+        } else {
+            filters.push(spec.transfer_filter.clone())
+        }
+    }
     if fit == "cover" {
         let origin = ""
         if has_aligned {
@@ -497,15 +284,29 @@ priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
         if fit == "contain" {
             filters.push("crop@full_canvas=${ow_s}:${oh_s}:exact=1")
         }
+        // Bound trailing pad frames so a zero-frame decoder EOF cannot spin `tpad` indefinitely.
+        let stop_pad = if spec.length >= 2_147_483_646 { 2_147_483_647 } else { spec.length + 1 }
         proj_rf_push_strs(mut filters, [
             "format=yuv420p",
             "setparams=field_mode=prog:color_primaries=unknown:color_trc=unknown:chroma_location=unknown",
-            "tpad=start=1:stop=-1", "setpts='max(PTS-1,0)'",
+            "tpad=start=1:stop=${stop_pad}", "setpts='max(PTS-1,0)'",
             "fps=${rat_to_str(spec.rate)}", "trim=end_frame=${spec.length}",
         ])
         return (proj_rf_join(filters.view_of(), ","), .None)
     }
-    filters.push("format=yuva${chroma}p")
+    if spec.transfer_filter.len() > 0 && spec.has_alpha {
+        let t = spec.pad_index
+        let cw = if fit == "cover" { "${w_i}" } else { dw_s.clone() }
+        let ch = if fit == "cover" { "${h_i}" } else { dh_s.clone() }
+        let cs = if need_even {
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2,${spec.transfer_filter},crop=${cw}:${ch}:0:0:exact=1"
+        } else {
+            spec.transfer_filter.clone()
+        }
+        filters.push("format=yuva${chroma}p,split[csc${t}][csa${t}];[csc${t}]format=yuv${chroma}p,${cs}[csy${t}];[csa${t}]alphaextract[csm${t}];[csy${t}][csm${t}]alphamerge,format=yuva${chroma}p")
+    } else {
+        filters.push("format=yuva${chroma}p")
+    }
     let opacity = pjson_py_num(pjson_get(clip, "opacity") ?? PJson.Int(1)) ?? 1.0
     if opacity != 1.0 {
         let opacity_s = proj_py_float(opacity)?
@@ -515,9 +316,57 @@ priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
     (proj_rf_join(filters.view_of(), ","), .Some(overlay))
 }
 
-/// Exact `render._graph`: assemble one FFmpeg input and filter_complex command tail.
+/// Active input count at which FFmpeg caps per-input decoders and the filtergraph to one thread.
+priv const FFMPEG_SINGLE_THREAD_INPUTS: u64 = 16u64
+
+/// Append one clip's FFmpeg input flags, optionally capping decoder threads to 1 and keeping
+/// `-c:v <decoder>` immediately before `-i`.
+priv fn push_input_args(mut inputs: Vec<str>, args: [str], decoder: Option<str>,
+    single_thread: bool) {
+    if (decoder.is_some() || single_thread) && args.len() >= 2 && args[args.len() - 2] == "-i" {
+        let split = args.len() - 2
+        let i: u64 = 0
+        while i < split {
+            if single_thread && args[i] == "-threads:v" && i + 1 < split { i += 2; continue }
+            inputs.push(args[i].clone())
+            i += 1
+        }
+        if single_thread { proj_rf_push_strs(mut inputs, ["-threads", "1"]) }
+        if decoder is .Some(dec) { proj_rf_push_strs(mut inputs, ["-c:v", dec.clone()]) }
+        proj_rf_push_strs(mut inputs, ["-i", args[split + 1].clone()])
+        return
+    }
+    proj_rf_push_strs(mut inputs, args)
+}
+
+/// Inspection-only `render._graph`: assemble one FFmpeg input and filter_complex command tail.
+/// Any temporary `gain_db` envelope directory referenced by `-i` is removed before return, so
+/// the returned argv is expired and must not be executed; use `build_ffmpeg_graph_with_envs` to run it.
 priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, end: i64,
     audio: bool, direct_base: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let (args, env_dir) = build_ffmpeg_graph_with_envs(project, media, start, end, audio, direct_base, ".")?
+    if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    args
+}
+
+priv fn build_ffmpeg_graph_with_envs(project: PJson, media: [ProjMediaMetadata], start: i64,
+    end: i64, audio: bool, direct_base: bool, stage_parent: str) -> (Vec<str>, Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let envs = new_gain_envelope_sink(stage_parent)
+    let args = try {
+        build_ffmpeg_graph_inner(project, media, start, end, audio, direct_base, mut envs)?
+    } catch {
+        ProjError { code, field, message, extra } => {
+            cleanup_gain_envelope_sink(mut envs)
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    (args, take_gain_envelope_dir(mut envs))
+}
+
+priv fn build_ffmpeg_graph_inner(project: PJson, media: [ProjMediaMetadata], start: i64, end: i64,
+    audio: bool, direct_base: bool, mut envs: GainEnvelopeSink) -> Vec<str>
     needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
     let rate = proj_rate_of(project)?
     let (width, height) = proj_rf_size(project)?
@@ -529,10 +378,25 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
     let sounds: Vec<str> = []
     let quantized = Map.new<str, bool>()
     let ms_quantized = Map.new<str, bool>()
-    let fade_mix = audio && proj_rf_has_audio_fades(project, media)
     let index: i64 = 0
     let zero: Option<str> = .None
     let planned = proj_rf_plan_clips(project, media, audio)
+    let env_inputs: u64 = if audio {
+        let (ef, _) = plan_gain_envelope_budget(planned.view_of(), media, rate, start, end)?
+        ef
+    } else { 0u64 }
+    let active_inputs: u64 = env_inputs
+    for ci in 0..planned.len() {
+        let clip = planned[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        if at + (pjson_get_i64(clip, "duration") ?? 0) <= start || at >= end { continue }
+        let item = media[proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0]
+        let pic = item.video && pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+            && pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1))
+        let snd = audio && item.audio && pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true))
+        if pic || snd { active_inputs += 1 }
+    }
+    let single_thread = active_inputs >= FFMPEG_SINGLE_THREAD_INPUTS
     for ci in 0..planned.len() {
         let clip = planned[ci]
         let at = pjson_get_i64(clip, "at") ?? 0
@@ -563,23 +427,31 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
                 RationalError { .. } => fail proj_failed("rational overflow")
             }
         } else { source }
-        let seek = proj_rf_seek(pic_source)?
+        // Decode unindexed MPEG-TS/PS video from stream start so `-ss` cannot land mid-GOP
+        // past the preceding keyframe; `trim` stops decoding once the target window ends.
+        let seek = if picture && is_unindexed_stream_container(item) {
+            0
+        } else {
+            proj_rf_seek(pic_source)?
+        }
         let audio_seek = if sound {
-            proj_rf_audio_seek(clip, item, rate, speed, begin, fade_mix)?
+            proj_rf_audio_seek(clip, item, rate, speed, begin)?
         } else { seek }
         let args = proj_rf_input(item, if picture { seek } else { audio_seek })
         let sync_picture = picture && !proj_slice_has(args.view_of(), "-nofind_stream_info")
         if sync_picture || has_video_start {
             if zero is .None {
                 zero = .Some("${index}")
-                proj_rf_push_strs(mut inputs, ["-f", "lavfi", "-i", "nullsrc=s=16x16:r=1:d=1"])
+                push_input_args(mut inputs, ["-f", "lavfi", "-i", "nullsrc=s=16x16:r=1:d=1"],
+                    .None, single_thread)
                 index += 1
             }
             if zero is .Some(z) {
                 proj_rf_push_strs(mut inputs, ["-seek_timestamp", "1", "-isync", z.clone()])
             }
         }
-        proj_rf_push_strs(mut inputs, args.view_of())
+        let decoder: Option<str> = if picture { vp_alpha_decoder(item) } else { .None }
+        push_input_args(mut inputs, args.view_of(), decoder, single_thread)
         if picture {
             let rounding = "up"
             if rat_eq(speed, rat_one()) && (pjson_get_str(item.json, "video_codec") ?? "") == "ffv1" {
@@ -589,7 +461,10 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
                 }
                 if quantized.lookup(vpath.clone()) ?? false { rounding = "near" }
             }
+            let has_alpha = proj_pm_alpha_pix(pjson_get_str(item.json, "pixel_format") ?? "")
+                || pjson_truthy(pjson_get(item.json, "alpha_capable") ?? PJson.Null)
             let direct = direct_base && video == "[base]" && begin == start && finish == end
+                && !has_alpha
                 && (pjson_get_str(item.json, "video_codec") ?? "") == "h264"
                 && !pjson_truthy(pjson_get(item.json, "rotation") ?? PJson.Null)
                 && chroma == "420"
@@ -598,10 +473,14 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
             let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
             let fit_rect = if aligned.is_some() { aligned } else { fitted_pixel_rect(clip, item, width, height) }
             let bias = if rounding == "near" { rat_zero() } else { media_pts_bias(item, rate, mut ms_quantized) }
+            let transfer_filter = bt709_transfer_filter(item)?
             let vspec = ProjRfVideoSpec {
                 rate: rate, speed: speed, source: pic_source, bias: bias, offset: begin - start,
                 length: finish - begin, size_w: width, size_h: height, direct: direct,
                 color_suffix: scale_bt709_suffix(item),
+                transfer_filter: transfer_filter,
+                has_alpha: has_alpha,
+                pad_index: index,
             }
             let (filters, overlay_opt) = proj_rf_video(clip, vspec, chroma, fit_rect, rounding)?
             if direct {
@@ -622,11 +501,19 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
                     }
                 }
                 let extra = proj_rf_input(item, audio_seek)
-                proj_rf_push_strs(mut inputs, extra.view_of())
+                push_input_args(mut inputs, extra.view_of(), .None, single_thread)
             }
-            let afilters = proj_rf_audio(clip, rate, speed, start, begin, finish, audio_seek, video_start)?
-            graph.push("[${index}:a:0]${afilters}[a${index}]")
-            sounds.push("[a${index}]")
+            let audio_index = index
+            set_gain_envelope_next_input(mut envs, audio_index + 1)
+            let afilters = proj_rf_audio(clip, rate, speed, start, begin, finish, audio_seek, video_start, item.audio_channels, mut envs)?
+            let env_paths = take_gain_envelope_pending(mut envs)
+            for ei in 0..env_paths.len() {
+                let eargs = gain_envelope_input_args(env_paths[ei])
+                push_input_args(mut inputs, eargs.view_of(), .None, single_thread)
+                index += 1
+            }
+            graph.push("[${audio_index}:a:0]${afilters}[a${audio_index}]")
+            sounds.push("[a${audio_index}]")
         }
         index += 1
     }
@@ -646,6 +533,7 @@ priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, en
     }
     let out: Vec<str> = []
     proj_rf_push_strs(mut out, inputs.view_of())
+    if single_thread { proj_rf_push_strs(mut out, ["-filter_complex_threads", "1"]) }
     out.push("-filter_complex")
     let parts: Vec<str> = [canvas.clone()]
     for i in 0..graph.len() { parts.push(graph[i].clone()) }
@@ -675,15 +563,19 @@ priv fn tag_bt709_video_graph(mut graph_args: Vec<str>, codec: str) {
     graph_args[mi] = "[vout]"
 }
 
-priv fn proj_rf_render_args(project: PJson, media: [ProjMediaMetadata], out: str, start: i64,
-    end: i64, codec: str, audio: bool, quality: i64, keyframes: i64, direct_base: bool)
-    -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+priv fn build_ffmpeg_render_args_with_envs(project: PJson, media: [ProjMediaMetadata], out: str,
+    start: i64, end: i64, codec: str, audio: bool, quality: i64, keyframes: i64, direct_base: bool,
+    stage_parent: str) -> (Vec<str>, Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
     let args: Vec<str> = []
     proj_rf_push_strs(mut args, [
         "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-xerror",
         "-nostats", "-progress", "pipe:1", "-copyts", "-start_at_zero",
     ])
-    let graph_args = proj_rf_graph(project, media, start, end, audio, direct_base)?
+    let enc_args = proj_rf_encoding(codec, audio, quality, keyframes)?
+    let (graph_args, env_dir) = build_ffmpeg_graph_with_envs(
+        project, media, start, end, audio, direct_base, stage_parent,
+    )?
     if codec != "png" {
         tag_bt709_video_graph(mut graph_args, codec)
     }
@@ -691,10 +583,38 @@ priv fn proj_rf_render_args(project: PJson, media: [ProjMediaMetadata], out: str
     proj_rf_push_strs(mut args, [
         "-map_metadata", "-1", "-map_chapters", "-1", "-fps_mode", "passthrough",
     ])
-    let enc_args = proj_rf_encoding(codec, audio, quality, keyframes)?
     proj_rf_push_strs(mut args, enc_args.view_of())
     args.push(out.clone())
+    (args, env_dir)
+}
+
+/// Inspection-only FFmpeg render argv builder. Any temporary `gain_db` envelope directory
+/// referenced by `-i` is removed before return, so the returned argv is expired and must not be
+/// executed; use `build_ffmpeg_render_args_with_envs` or `proj_rf_render` to run FFmpeg.
+priv fn proj_rf_render_args(project: PJson, media: [ProjMediaMetadata], out: str, start: i64,
+    end: i64, codec: str, audio: bool, quality: i64, keyframes: i64, direct_base: bool)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let (args, env_dir) = build_ffmpeg_render_args_with_envs(
+        project, media, out, start, end, codec, audio, quality, keyframes, direct_base,
+        proj_sv_parent(out),
+    )?
+    if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
     args
+}
+
+/// Runs one FFmpeg render attempt and removes its temporary `gain_db` envelope directory before
+/// returning, so a non-direct retry never overlaps the first attempt's temporary files on disk.
+priv fn run_ffmpeg_render_attempt(project: PJson, media: [ProjMediaMetadata], out: str,
+    start: i64, end: i64, codec: str, audio: bool, quality: i64, keyframes: i64,
+    direct_base: bool, progress: bool) -> ProjRfRunOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let stage_parent = proj_sv_parent(out)
+    let (args, env_dir) = build_ffmpeg_render_args_with_envs(project, media, out, start, end, codec,
+        audio, quality, keyframes, direct_base, stage_parent)?
+    defer {
+        if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    }
+    run_ffmpeg_with_spilled_graph(args.view_of(), end - start, stage_parent, progress)?
 }
 
 /// Exact `render.render`: write [start, end) through FFmpeg, retrying non-direct after a crop miss.
@@ -708,13 +628,11 @@ priv fn proj_rf_render(project: PJson, media: [ProjMediaMetadata], out: str, sta
         audio = false
     }
     let total = end - start
-    let args = proj_rf_render_args(project, media, out, start, end, codec,
-        audio, quality, keyframes, true)?
-    let first = proj_rf_run_outcome(args, total)
+    let first = run_ffmpeg_render_attempt(project, media, out, start, end, codec,
+        audio, quality, keyframes, true, progress)?
     if !first.spawn_failed && first.status != 0 && first.needs_canvas && first.frames == 0 {
-        let args2 = proj_rf_render_args(project, media, out, start, end, codec,
-            audio, quality, keyframes, false)?
-        let second = proj_rf_run_outcome(args2, total)
+        let second = run_ffmpeg_render_attempt(project, media, out, start, end, codec,
+            audio, quality, keyframes, false, progress)?
         proj_rf_finish_run(second, total, progress)?
     } else {
         proj_rf_finish_run(first, total, progress)?

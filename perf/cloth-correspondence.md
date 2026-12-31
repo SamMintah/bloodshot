@@ -1,5 +1,7 @@
 # Keeping a logo on the same shirt fibres
 
+> **Historical note:** This note records pre-migration evaluation results; the `bloodshot correspond` and `bloodshot cloth` commands were removed when the repository moved to pure Blood.
+
 ## Implementation results: source-driven correspondence
 
 `bloodshot correspond` replaces the pose-interpolated demo grid. It requires the
@@ -65,10 +67,12 @@ Download `C01-10.zip` from the [GMU DOT dataset](https://doi.org/10.13021/ORC202
 [Li et al.](https://fluorescentdot.github.io/) projected invisible fluorescent
 markers onto unmarked camera views. We use `cam001` in four recordings.
 
-`python3 -B scripts/bench-correspond.py C01-10.zip --scene C05` tests
-the classical solver. Add `--alltracker ../alltracker --weights standard.pth`
-for the second mode. Both runs solve all 599 pictures
-from a fixed crop and rectangle. The script only reads point labels after
+> **Historical note:** The pre-migration `bench-correspond` harness was removed when the repository moved to pure Blood; retrieve it from git history to replay these runs.
+
+The historical harness ran on `C01-10.zip` with `--scene C05` for the
+classical solver, adding `--alltracker ../alltracker --weights standard.pth`
+for the second mode. Both runs solved all 599 pictures
+from a fixed crop and rectangle, reading point labels only after
 solving. Score 160 interior IDs × 598 non-reference pictures. Missing results
 count against the 3 px fraction. Median and p90 are conditional on coverage;
 all eight runs here had 100% coverage.

@@ -89,6 +89,7 @@ priv fn proj_metal_scene_pins(
         let field = "clips[$i]"
         let exr_seq_true = pjson_get_bool(src.json, "exr_sequence", false)
         let is_exr_seq = pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null)
+        let is_img_seq = media_is_image_sequence(src.json)
         let curves_j: PJson = PJson.Arr([]); let effects_j: PJson = PJson.Arr([])
         if is_linear {
             proj_require(
@@ -154,7 +155,7 @@ priv fn proj_metal_scene_pins(
                     art_entries[gi].value = PJson.Obj(move gen_entries)
                 }
             }
-        } else if is_exr_seq {
+        } else if is_exr_seq || is_img_seq {
             exr_seq = proj_metal_exr_register(mut exr_sequences, mut sequence_slots, src, "$field.src")?
         } else if src.still {
             let path = src.path.clone()
@@ -302,11 +303,11 @@ priv fn proj_metal_scene_pins(
         )?
     }
     if order_opt is .Some(rank_map) {
-        clips_idx.sort_by(|a: u64, b: u64| -> Ordering {
+        clips_idx.sort_by { a: u64, b: u64 =>
             let ra = rank_map.lookup(row_id[a]) ?? 0; let rb = rank_map.lookup(row_id[b]) ?? 0
             if ra < rb { Ordering.Less } else if ra > rb { Ordering.Greater }
             else if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
-        })
+        }
     }
     if !is_linear {
         let ordered: Vec<u64> = []
@@ -339,10 +340,10 @@ priv fn proj_metal_scene_pins(
         }
         proj_check_texture_budget(still_sources.view_of())?
     }
-    edges.sort_by(|a: ProjSceneEdge, b: ProjSceneEdge| -> Ordering {
+    edges.sort_by { a: ProjSceneEdge, b: ProjSceneEdge =>
         if a.frame < b.frame { Ordering.Less } else if a.frame > b.frame { Ordering.Greater }
         else if a.delta < b.delta { Ordering.Less } else if a.delta > b.delta { Ordering.Greater } else { Ordering.Equal }
-    })
+    }
     let depth: i64 = 0
     for i in 0..edges.len() {
         depth += edges[i].delta

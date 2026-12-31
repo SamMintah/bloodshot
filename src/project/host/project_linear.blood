@@ -36,7 +36,8 @@ priv struct ProjectOpticalGlow {
     tint: Vec<f32>
 }
 
-/// A signed EXR take: kind 0 is one still file, 1 a frame pattern, 2 a list of frame paths.
+/// A signed EXR take (kinds 0..3) or PNG/JPEG image sequence (kinds 5 pattern, 6 file list).
+/// Non-zero `rate_num`/`rate_den` maps time-clock clips through the sequence's own frame rate.
 @derive(std.Json)
 priv struct ProjectExrSequence {
     kind: u32
@@ -44,6 +45,8 @@ priv struct ProjectExrSequence {
     count: u64
     spec: str
     layer: str = ""
+    rate_num: u64 = 0
+    rate_den: u64 = 0
 }
 
 /// The renderer's blend modes: OVER, EMIT, MULTIPLY and MATTE in that order.
@@ -318,10 +321,11 @@ priv fn lin_test_clip(
 }
 
 priv fn lin_test_manifest(move clip: ProjectClip) -> ProjectManifest {
+    let flavor = std.path.host_flavor()
     ProjectManifest {
         high_depth: true, width: 16u32, height: 16u32, rate_num: 24, rate_den: 1, start: 0, end: 4
-        codec: "prores", quality: 90u8, files: ["/tmp/cam.mov"]
-        exr_sequences: [ProjectExrSequence { kind: 0u32, count: 16, spec: "/tmp/seq.exr" }]
+        codec: "prores", quality: 90u8, files: [std.path.join_in(flavor, "target", "cam.mov")]
+        exr_sequences: [ProjectExrSequence { kind: 0u32, count: 16, spec: std.path.join_in(flavor, "target", "seq.exr") }]
         clips: [move clip]
     }
 }

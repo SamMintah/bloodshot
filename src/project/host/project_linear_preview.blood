@@ -110,7 +110,8 @@ priv fn linear_preview_same_sequences(a: [ProjectExrSequence], b: [ProjectExrSeq
     if a.len != b.len { return false }
     for i in 0..a.len {
         if a[i].kind != b[i].kind || a[i].frame_origin != b[i].frame_origin || a[i].count != b[i].count
-            || a[i].spec != b[i].spec || a[i].layer != b[i].layer { return false }
+            || a[i].spec != b[i].spec || a[i].layer != b[i].layer
+            || a[i].rate_num != b[i].rate_num || a[i].rate_den != b[i].rate_den { return false }
     }
     true
 }
@@ -305,7 +306,7 @@ pub fn preview_linear_manifest(path: str)
 
 priv fn preview_test_manifest(end: u64, plate: str) -> ProjectManifest {
     let flavor = std.path.host_flavor()
-    let dir = std.path.parent_in(flavor, plate) ?? "/tmp"
+    let dir = std.path.parent_in(flavor, plate) ?? "target"
     let still = std.path.join_in(flavor, dir, "seq_still.exr")
     let seq_dir = std.path.join_in(flavor, dir, "seq_dir")
     let seq_pat = std.path.join_in(flavor, seq_dir, "f.%04d.exr")

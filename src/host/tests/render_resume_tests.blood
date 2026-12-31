@@ -131,7 +131,7 @@ test "bloodshot.capture: render --resume skips valid frames, replaces stale .tmp
         // 1. Fresh reference render (streaming path, unchanged).
         let fresh_mp4 = "$root/fresh.mp4"
         std.sys.Stdio.Capture.clear_stderr()
-        let fresh_st = render_video_with(sc_full, spec, fresh_mp4, 0, 5, opts, blur, false)?
+        let fresh_st = render_video_with(sc_full, spec, fresh_mp4, VideoRenderOptions { start_frame: 0, end_frame: 5, render: opts, blur, include_audio: false })?
         let fresh_hashes = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
         assert fresh_st.frames == 5 && fresh_hashes.len() == 5
 
@@ -165,7 +165,7 @@ test "bloodshot.capture: render --resume skips valid frames, replaces stale .tmp
         // 3. Resume with a witness that traps if frames 0 or 1 are ever re-drawn.
         let sc_resume = build_resume_scene(2)
         std.sys.Stdio.Capture.clear_stderr()
-        let (res_st, skipped) = render_video_resumable(sc_resume, spec, resumed_mp4, 0, 5, opts, blur, false)?
+        let (res_st, skipped) = render_video_resumable(sc_resume, spec, resumed_mp4, 0, 5, opts, blur, [], false)?
         let res_hashes = extract_frame_hash_lines(std.sys.Stdio.Capture.stderr_text() ?? "")
 
         assert skipped == 2
@@ -280,12 +280,304 @@ test "bloodshot.capture: resume rejects mismatched settings, corrupt metadata, a
 
         let deep_spec = CanvasSpec { deep: true, ..sc.spec }
         let deep_rejected = try {
-            let _ = render_video_resumable(sc, deep_spec, "target/never-deep.mp4", 0, 1, RenderOptions {}, BlurConfig {}, false)?
+            let _ = render_video_resumable(sc, deep_spec, "target/never-deep.mp4", 0, 1, RenderOptions {}, BlurConfig {}, [], false)?
             false
         } catch {
             Error { kind: ErrorKind.Cli, detail } => detail.contains("deep")
             e => fail e
         }
         assert deep_rejected
+    }
+}
+test "bloodshot.io: encode_png_rgba16 writes valid big-endian 16-bit RGBA PNG and deep resume accepts it" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("png16")
+        let root = "target/png16-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let w = 16u32
+        let h = 16u32
+        let samples: Vec<u16> = Vec.with_capacity((w * h * 4u32).to_u64())
+        for y in 0u64..h.to_u64() {
+            for x in 0u64..w.to_u64() {
+                if y == 0 && x == 0 {
+                    samples.push(0x0000u16); samples.push(0x0001u16)
+                    samples.push(0x0102u16); samples.push(0xFFFFu16)
+                } else if y == 0 && x == 1 {
+                    samples.push(0x7FFFu16); samples.push(0x8000u16)
+                    samples.push(0xABCDu16); samples.push(0xFFFEu16)
+                } else {
+                    samples.push(((x * 8191u64 + y * 131u64) & 0xFFFFu64).to_u16())
+                    samples.push(((y * 10921u64 + x * 257u64) & 0xFFFFu64).to_u16())
+                    samples.push((((x + y) * 5003u64 + 0x0037u64) & 0xFFFFu64).to_u16())
+                    samples.push((0xC000u64 + x * 17u64 + y * 31u64).to_u16())
+                }
+            }
+        }
+
+        let png_path = "$root/f0.png"
+        write_rgba16_png(samples.view_of(), w, h, png_path)?
+        let bytes = std.sys.Fs.read(png_path)?
+        let bv = bytes.view_of()
+        // IHDR starts at byte 8 (len 4 + "IHDR" 4 + w 4 + h 4 + bit_depth + color_type).
+        assert bv.len() > 33
+        assert bv[24] == 16u8 && bv[25] == 6u8 && bv[26] == 0u8 && bv[27] == 0u8 && bv[28] == 0u8
+
+        // Chunk CRC32 and depth-gated validation.
+        let idat: Vec<u8> = []
+        assert !validate_png_chunks(bv, w, h, false, false, mut idat)
+        assert !validate_png_chunks(bv, w, h, true, false, mut idat, true)
+        assert validate_png_chunks(bv, w, h, false, true, mut idat, true)
+        assert idat.len() > 0
+
+        // Flip one byte in IHDR payload to confirm CRC32 rejects corruption.
+        let corrupt = bytes.clone()
+        corrupt[24] = 8u8
+        let unused: Vec<u8> = []
+        assert !validate_png_chunks(corrupt.view_of(), w, h, false, false, mut unused, true)
+
+        // --stills --resume accepts 16-bit PNG only when CanvasSpec.deep is true.
+        let shallow = CanvasSpec {
+            width_px: EvenPx(w), height_px: EvenPx(h), scale: BackingScale.OneX, deep: false,
+            ..CanvasSpec.hd1080p60()
+        }
+        let deep = CanvasSpec { deep: true, ..shallow }
+        assert !stills_frame_ready(root, 0, shallow, false)
+        assert stills_frame_ready(root, 0, deep, false)
+
+        // Confirm no leftover staging file in directory.
+        let entries = std.sys.Fs.list(root)?
+        assert entries.len() == 1
+
+        // Independent ffprobe + ffmpeg rgba64be bit-exact round-trip.
+        let probe = std.sys.command("ffprobe")
+        probe.args = [
+            "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=pix_fmt,bits_per_raw_sample,width,height",
+            "-of", "csv=p=0", png_path.clone(),
+        ]
+        probe.stdout = std.sys.Stream.Capture {}
+        probe.stderr = std.sys.Stream.Capture {}
+        let probed = std.sys.Process.run_status(probe)?
+        assert probed.status is std.sys.Exit.Code { code: 0u8 }
+        let line = probed.stdout.trim()
+        assert line.contains("rgba64be") && line.contains("16")
+
+        let raw_path = "$root/decoded.rgba64be"
+        let dec = std.sys.command("ffmpeg")
+        dec.args = [
+            "-nostdin", "-y", "-v", "error", "-i", png_path.clone(),
+            "-pix_fmt", "rgba64be", "-f", "rawvideo", raw_path.clone(),
+        ]
+        dec.stdout = std.sys.Stream.Null {}
+        dec.stderr = std.sys.Stream.Capture {}
+        let decoded_run = std.sys.Process.run_status(dec)?
+        assert decoded_run.status is std.sys.Exit.Code { code: 0u8 }
+        let raw = std.sys.Fs.read(raw_path)?
+        assert raw.len() == samples.len() * 2u64
+        for i in 0..samples.len() {
+            let got = (raw[i * 2u64].to_u16() << 8) | raw[i * 2u64 + 1u64].to_u16()
+            assert got == samples[i]
+        }
+
+        // Invalid dimensions, sample count, and empty output path fail cleanly.
+        let empty_u16: [u16; 0] = []
+        assert (try { let _ = encode_png_rgba16(0u32, 1u32, empty_u16)?; false } catch { Error { .. } => true })
+        assert (try { let _ = encode_png_rgba16(1u32, 0u32, empty_u16)?; false } catch { Error { .. } => true })
+        assert (try { let _ = encode_png_rgba16(w, h, samples.view_of()[0..4])?; false } catch { Error { .. } => true })
+        assert (try { write_rgba16_png(samples.view_of(), w, h, "")?; false } catch { Error { .. } => true })
+    }
+}
+
+@derive(Copy)
+priv struct TransparentPatch {}
+
+impl Painter for TransparentPatch {
+    fn draw(_r: TransparentPatch, _s: Sample, mut _st: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("transparent-root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let red = ui.Color.from_rgb(0xe02030u32, 1.0)
+        let _ = draw_panel(mut v, "patch", ui.Rect.new(0.0, 0.0, 16.0, 16.0), PanelSpec { fill: red })
+        v.end(move root)
+    }
+}
+
+test "bloodshot.capture: resume stamp omits empty shutter_ranges and fails closed on schedule or alpha mismatch" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-shutter-range")
+        let root = "target/resume-shutter-range-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let spec = CanvasSpec {
+            width_px: EvenPx(64u32), height_px: EvenPx(64u32), fps: Fps(30u32),
+            scale: BackingScale.OneX, shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(180u16),
+            ..CanvasSpec.hd1080p60()
+        }
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) } }
+
+        // Omitting --shutter-range leaves the encoded JSON free of the new key (byte-identical to legacy).
+        let plain_stamp = resume_stamp_for_render(spec, blur, 0, 10, false, false)
+        let plain_json = std.json.encode(plain_stamp)
+        assert !plain_json.contains("shutter_ranges")
+        let legacy_dir = "$root/legacy.resume"
+        std.sys.Fs.make_dir_all(legacy_dir)?
+        std.sys.Fs.write("$legacy_dir/meta.json", std.bytes.of_str(plain_json))?
+        // Resuming a legacy stamp without --shutter-range succeeds.
+        prepare_resume_dir(legacy_dir, resume_stamp_for_render(spec, blur, 0, 10, false, false))?
+        // Resuming a legacy stamp WITH --shutter-range fails closed.
+        let sched_a = format_shutter_ranges(parse_shutter_ranges(["2..6:4", "6..8:8"])?.view_of())
+        let sched_a_reordered = format_shutter_ranges(parse_shutter_ranges(["6..8:8,2..4:4,4..6:4"])?.view_of())
+        let sched_b = format_shutter_ranges(parse_shutter_ranges(["2..6:6,6..8:8"])?.view_of())
+        assert sched_a == sched_a_reordered
+
+        let legacy_vs_ranged = try {
+            prepare_resume_dir(legacy_dir, resume_stamp_for_render(spec, blur, 0, 10, false, false, sched_a))?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("shutter_ranges")
+            e => fail e
+        }
+        assert legacy_vs_ranged
+
+        // --render --resume accepts an equivalent reordered/coalesced schedule and rejects changes or removal.
+        let ranged_dir = "$root/ranged.resume"
+        prepare_resume_dir(ranged_dir, resume_stamp_for_render(spec, blur, 0, 10, false, false, sched_a))?
+        prepare_resume_dir(ranged_dir, resume_stamp_for_render(spec, blur, 0, 10, false, false, sched_a_reordered))?
+        let ranged_vs_diff = try {
+            prepare_resume_dir(ranged_dir, resume_stamp_for_render(spec, blur, 0, 10, false, false, sched_b))?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("shutter_ranges")
+            e => fail e
+        }
+        assert ranged_vs_diff
+        let ranged_vs_plain = try {
+            prepare_resume_dir(ranged_dir, resume_stamp_for_render(spec, blur, 0, 10, false, false))?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("shutter_ranges")
+            e => fail e
+        }
+        assert ranged_vs_plain
+
+        // --stills --resume enforces both shutter_ranges and transparent, and omits shutter_ranges when unset.
+        let stills_plain = std.json.encode(resume_stamp_for_stills(spec, spec, blur, false, .None))
+        assert !stills_plain.contains("shutter_ranges")
+        let stills_dir = "$root/stills"
+        std.sys.Fs.make_dir_all(stills_dir)?
+        prepare_stills_resume(stills_dir, spec, spec, blur, false, .None, sched_a, true)?
+        prepare_stills_resume(stills_dir, spec, spec, blur, false, .None, sched_a_reordered, true)?
+        let stills_bad_sched = try {
+            prepare_stills_resume(stills_dir, spec, spec, blur, false, .None, sched_b, true)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("shutter_ranges")
+            e => fail e
+        }
+        assert stills_bad_sched
+        let stills_bad_alpha = try {
+            prepare_stills_resume(stills_dir, spec, spec, blur, false, .None, sched_a, false)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("transparent")
+            e => fail e
+        }
+        assert stills_bad_alpha
+    }
+}
+
+test "bloodshot.capture: --shutter-range drives per-frame taps in render and resume, and 2D --still/--stills --transparent keeps alpha" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("shutter-range-e2e")
+        let root = "target/shutter-range-e2e-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 4 frames [0..4) at 180 deg: base 1x, override 1..3:4 => 1 + 4 + 4 + 1 = 10 subframes.
+        let sc = build_resume_scene(0)
+        let spec = CanvasSpec { shutter_deg: ShutterDeg(180u16), ..sc.spec }
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Hann, dither: false }
+        let ranges = parse_shutter_ranges(["1..3:4"])?
+        let opts = RenderOptions {
+            format: Format.Mp4H264
+            backend: Backend.Ffmpeg
+            verify_before_render: false
+            check_lufs: false
+            log_progress: false
+        }
+        let fresh_st = render_video_scheduled(sc, spec, "$root/fresh.mp4", 0, 4, opts, blur, ranges.view_of(), false)?
+        assert fresh_st.frames == 4 && fresh_st.total_subsamples == 10
+
+        // Pre-stage frames 0 and 1 under the same canonical schedule; resuming renders frames 2 (4x) and 3 (1x) = 5.
+        let res_mp4 = "$root/resumed.mp4"
+        let stage_dir = resume_stage_dir(res_mp4)
+        let stamp = resume_stamp_for_render(spec, blur, 0, 4, false, false, format_shutter_ranges(ranges.view_of()))
+        prepare_resume_dir(stage_dir, stamp)?
+        let dummy = bloodshot.measure.encode_png_rgba(64u32, 64u32, Vec.filled(64 * 64 * 4, 255u8).view_of())
+        std.sys.Fs.write(resume_frame_path(stage_dir, 0), dummy)?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 1), dummy)?
+
+        // Mismatched schedule refuses to touch the staging directory.
+        let other = parse_shutter_ranges(["1..3:2"])?
+        let refused = try {
+            let _ = render_video_resumable(sc, spec, res_mp4, 0, 4, opts, blur, other.view_of(), false)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("shutter_ranges")
+            e => fail e
+        }
+        assert refused && std.sys.Fs.exists(resume_frame_path(stage_dir, 0))?
+
+        let sc_res = build_resume_scene(2)
+        let (res_st, skipped) = render_video_resumable(sc_res, spec, res_mp4, 0, 4, opts, blur, ranges.view_of(), false)?
+        assert skipped == 2 && res_st.frames == 4 && res_st.total_subsamples == 5
+
+        // 2D flat --still --transparent and --stills --transparent preserve straight-alpha RGBA.
+        let t_spec = CanvasSpec {
+            width_px: EvenPx(32u32), height_px: EvenPx(32u32), fps: Fps(10u32),
+            scale: BackingScale.OneX, shutter_samples: SubSamples(1u8), shutter_deg: ShutterDeg(0u16),
+            ..CanvasSpec.hd1080p60()
+        }
+        let t_dur = frame_to_ns(1, t_spec.fps)
+        let t_scene = Scene<TransparentPatch> {
+            title: "TransparentPatch", spec: t_spec, duration_ns: t_dur,
+            rig: TransparentPatch {}, tl: CompiledTimeline.empty(t_dur), audio: [],
+        }
+        let still_alpha = "$root/alpha.png"
+        let .Ok(cli_alpha) = parse_request(["--still", still_alpha.clone(), "--at", "f0", "--transparent"]) else {
+            assert false
+            return
+        }
+        assert run_scene_cli(t_scene, move cli_alpha) == 0u8
+        let img_a = decode_image_rgba(still_alpha)?
+        let in_off = (4u64 * 32u64 + 4u64) * 4u64
+        let out_off = (24u64 * 32u64 + 24u64) * 4u64
+        assert img_a.rgba[in_off + 3] == 255u8 && img_a.rgba[in_off] > 180u8
+        assert img_a.rgba[out_off + 3] == 0u8
+
+        // On Linux, omitting --transparent keeps the existing flat-still opaque theme clear untouched.
+        if std.os.target_os() == 0u8 {
+            let still_plain = "$root/plain.png"
+            let .Ok(cli_plain) = parse_request(["--still", still_plain.clone(), "--at", "f0"]) else {
+                assert false
+                return
+            }
+            assert run_scene_cli(t_scene, move cli_plain) == 0u8
+            let img_p = decode_image_rgba(still_plain)?
+            assert img_p.rgba[out_off + 3] == 255u8
+        }
+
+        let stills_dir = "$root/alpha-stills"
+        let .Ok(cli_stills) = parse_request(["--stills", stills_dir.clone(), "--at", "f0", "--transparent"]) else {
+            assert false
+            return
+        }
+        assert run_scene_cli(t_scene, move cli_stills) == 0u8
+        let img_s = decode_image_rgba("$stills_dir/f0.png")?
+        assert img_s.rgba[in_off + 3] == 255u8 && img_s.rgba[out_off + 3] == 0u8
     }
 }

@@ -6,7 +6,7 @@ namespace bloodshot
 priv struct WeaveCase {
     mat: Material3D
     /// Slope map drawn at 16 bits, or no map.
-    slopes: Slope2D = Slope2D { w: 0u32, h: 0u32, dx: [], dy: [] }
+    slopes: Slope2D = Slope2D { width: 0u32, height: 0u32, dx: [], dy: [] }
     /// Warp coverage; negative = not woven.
     warp: f32 = -1.0
     /// Value of a roughness map; negative = no map.
@@ -30,7 +30,7 @@ priv fn weave_mean(c: WeaveCase) -> V3 needs { Host } fails { Error } {
         let cover = Field2D.fill(4u32, 4u32, c.warp).upload_linear(mut g)?
         mat.weave = Weave { warp: cover.r(), ..mat.weave }
     }
-    if c.slopes.w > 0u32 { mat.normal_map = c.slopes.upload_normal16(mut g)? }
+    if c.slopes.width > 0u32 { mat.normal_map = c.slopes.upload_normal16(mut g)? }
     if c.rough >= 0.0 { mat.roughness_map = Field2D.fill(4u32, 4u32, c.rough).upload_linear(mut g)? }
     let eye = c.from.unit().mul(400.0)
     let dark = c.sun.length() > 0.0
@@ -58,7 +58,7 @@ priv fn weave_foil() -> Material3D {
 }
 
 test "bloodshot.gpu: Weave crosses a warp and a weft highlight in proportion to coverage" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("weave")? { return } } }
     provide { Host, std.sys.SystemStdio } {
         // Warp yarns run along V (y) and spread light across themselves, along x; weft yarns the reverse.
         let across = v3(-0.62, 0.0, -0.78)
@@ -81,7 +81,7 @@ test "bloodshot.gpu: Weave crosses a warp and a weft highlight in proportion to 
 }
 
 test "bloodshot.gpu: Weave and its weft tint conserve energy in a white furnace" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("weave")? { return } } }
     provide { Host, std.sys.SystemStdio } {
         for view in [v3(0.0, 0.0, 1.0), v3(0.9, 0.0, 0.436)] {
             let white = weave_mean(WeaveCase { mat: weave_foil(), warp: 0.6, from: view, spp: 256u32 })?
@@ -105,7 +105,7 @@ test "bloodshot.gpu: Weave and its weft tint conserve energy in a white furnace"
 }
 
 test "bloodshot.gpu: maps and water land on both yarns of a Weave" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("weave")? { return } } }
     provide { Host, std.sys.SystemStdio } {
         // Yarns with the finish of the material itself cannot be told from it, whatever lies on top.
         let sun = v3(0.0, 0.0, -1.0)
@@ -137,7 +137,7 @@ priv fn weave_gravel(sigma: f32) -> Slope2D {
 }
 
 test "bloodshot.gpu: specular_aa gives a filtered normal map the highlight its slopes scatter" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("weave")? { return } } }
     provide { Host, std.sys.SystemStdio } {
         let sigma = 0.1f32
         let steel = Material3D { albedo: v3(1.0, 1.0, 1.0), metallic: 1.0, roughness: 0.1 }

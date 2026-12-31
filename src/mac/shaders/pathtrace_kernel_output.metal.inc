@@ -14,7 +14,8 @@
             st.bDiff=float4(winsorize(cam) ? brightest.diffuse : float3(0),needFilter ? distances : 0.f);
             st.bGloss=float4(winsorize(cam) ? brightest.glossy : float3(0),second);
             st.rDiff=float4(winsorize(cam) ? runner.diffuse : float3(0),third);
-            st.rGloss=float4(winsorize(cam) ? runner.glossy : float3(0),0.f);
+            st.rGloss=float4(winsorize(cam) ? runner.glossy : float3(0),
+                            (has_panes && has_volumetrics && needGeo) ? paneDepth : 60000.f);
             uint fl=(paneImages & 0xffffu) | (mixed ? 0x10000u : 0u) |
                     (brightestInAux ? 0x20000u : 0u) | (runnerInAux ? 0x40000u : 0u);
             uint2 lbl=first==~0u ? uint2(~0u) : objects[first].label.xy;
@@ -37,7 +38,7 @@
             float err2=dot(d,d);
             if (!finite1(err2)) err2=1.f;
             adaptErr[idx]=err2;
-            uint tagObj=first==~0u ? 0x3fffffffu : (first & 0x3ffffffeu);
+            uint tagObj=first==~0u ? 0x3fffffffu : min(first, 0x3ffffffeu);
             adaptTag[idx]=(mixed ? 2u : 0u) | (tagObj << 2u);
             if ((ap.outFlags & 128u) != 0u) adaptAlive[idx]=1u;
         }
@@ -45,7 +46,10 @@
     }
     // Reduce the camera estimates before any non-publishing lanes exit.
     // A refinement replays its prefix; only the final sample count applies.
-    if (!ordered) reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+    if (!ordered) {
+        reduce_eye(eyeSum,nearest,transmission,cohortLanes);
+        reduce_light_groups(lgSum,cohortLanes);
+    }
     if (!shard) {
         float scale=cam.quality.w/count;
         if (write_volume && !is_null_texture(volumeOut)) volumeOut.write(half4(clamp_plate(float4(eyeSum.volume*scale,1))),p);
@@ -53,6 +57,16 @@
         if (write_transmittance && !is_null_texture(transmissionOut))
             transmissionOut.write(half4(half3(saturate(eyeSum.transmittance/count)),1),p);
         if (write_matte && !is_null_texture(matteOut)) matteOut.write(half4(half3(saturate(eyeSum.matte/count)),1),p);
+        if (write_light_groups) {
+            if (!is_null_texture(group0Out)) group0Out.write(half4(clamp_plate(float4(lgSum.g[0]*scale,1))),p);
+            if (!is_null_texture(group1Out)) group1Out.write(half4(clamp_plate(float4(lgSum.g[1]*scale,1))),p);
+            if (!is_null_texture(group2Out)) group2Out.write(half4(clamp_plate(float4(lgSum.g[2]*scale,1))),p);
+            if (!is_null_texture(group3Out)) group3Out.write(half4(clamp_plate(float4(lgSum.g[3]*scale,1))),p);
+            if (!is_null_texture(group4Out)) group4Out.write(half4(clamp_plate(float4(lgSum.g[4]*scale,1))),p);
+            if (!is_null_texture(group5Out)) group5Out.write(half4(clamp_plate(float4(lgSum.g[5]*scale,1))),p);
+            if (!is_null_texture(group6Out)) group6Out.write(half4(clamp_plate(float4(lgSum.g[6]*scale,1))),p);
+            if (!is_null_texture(group7Out)) group7Out.write(half4(clamp_plate(float4(lgSum.g[7]*scale,1))),p);
+        }
         // Keep the nearest surface at silhouettes. Average transmittance over camera
         // samples, counting each spectral packet and split orbital quadrature once.
         if (write_primary) primary.write(float4(nearest,saturate(transmission/count),0,0),p);
@@ -64,7 +78,7 @@
         float4 sum=float4(a.xyz+b.xyz,directStar);
         for (ushort lane=1;lane<sample_lanes;lane*=2)
             sum+=simd_shuffle_xor(sum,lane);
-        if (!shard) dst.write(half4(clamp_plate(sum*(cam.quality.w/count))),p);
+        if (!shard) dst.write(half4(clamp_plate(sum*(cam.quality.w/count))),wp);
         if (write_aov) {
             float4 gn=slice ? float4(0) : normal, gb=slice ? float4(0) : base;
             // Orbital cohorts never contain panes; pane_image marks an idle lane
@@ -80,12 +94,12 @@
             if (!shard) {
                 float inv=1.f/float(max(1u,count));
                 float4 ab=gb*inv;
-                geometry.write(half4(float4(gn.xyz*inv,clamp(gn.w*inv,0.f,65000.f))),p);
+                geometry.write(half4(float4(gn.xyz*inv,clamp(gn.w*inv,0.f,65000.f))),wp);
                 // Undemodulated guide/AOV path: keep a deep 0.002 floor for dark albedo detail.
-                albedo.write(half4(float4(clamp(ab.rgb,.002f,65000.f),clamp(ab.w,-1.f,65000.f))),p);
+                albedo.write(half4(float4(clamp(ab.rgb,.002f,65000.f),clamp(ab.w,-1.f,65000.f))),wp);
                 uint2 lid=gid==~0u || gid==pane_image ? uint2(~0u) : objects[gid].label.xy;
                 if (gmix) lid.x|=0x80000000u;
-                labels.write(uint4(lid,0,0),p);
+                labels.write(uint4(lid,0,0),wp);
             }
         }
         return;
@@ -105,6 +119,7 @@
                 covered+=simd_shuffle_xor(covered,xorLane);
                 shell=max(shell,simd_shuffle_xor(shell,xorLane));
                 paneImages+=simd_shuffle_xor(paneImages,xorLane);
+                if (has_panes && has_volumetrics) paneDepth=min(paneDepth,simd_shuffle_xor(paneDepth,xorLane));
                 fresnel+=simd_shuffle_xor(fresnel,xorLane);
                 distanceSum+=simd_shuffle_xor(distanceSum,xorLane);
                 distances+=simd_shuffle_xor(distances,xorLane);
@@ -144,7 +159,7 @@
         next.bDiff=float4(brightest.diffuse,distances);
         next.bGloss=float4(brightest.glossy,second);
         next.rDiff=float4(runner.diffuse,third);
-        next.rGloss=float4(runner.glossy,directStar);
+        next.rGloss=float4(runner.glossy,(has_panes && has_volumetrics && !orbit) ? paneDepth : directStar);
         next.meta=uint4(first,paneImages | (uint(mixed)<<16u) |
                         (uint(triplets)<<17u) | (uint(multiple)<<18u),other,outside);
         prefix[pixel]=next;
@@ -173,7 +188,10 @@
     bool mirrorSky=paneImages>0 && !mixed && first==~0u;
     if (mirrorSky) {
         base=float4(1,1,1,-.5f);
-        normal=float4(0,0,0,60000.f);
+        // When every sample reflected off a pane, keep the nearest reflected hit
+        // depth for Air3D (pass_panes stays at surfDepth == 0); sky misses stay 60000.
+        float z=(has_panes && has_volumetrics && paneImages==count && paneDepth<60000.f) ? paneDepth : 60000.f;
+        normal=float4(0,0,0,z);
     }
     bool rim=studio_mis && spatial_filter(cam) && lens_edge(window,covered,count,paneImages);
     if (rim) {
@@ -184,15 +202,15 @@
     float exposure=cam.quality.w;
     float4 scale=float4(float3(exposure),exposure*exposure);
     if (spatial_filter(cam)) {
-        if (split_glass(cam) || key_light(cam)) front.write(half4(clamp_plate(float4(glint*(exposure/count),0))),p);
-        dst.write(half4(average(a*scale,count,tint)),p);
-        glossy.write(half4(average(b*scale,count,float3(1))),p);
+        if (split_glass(cam) || key_light(cam)) front.write(half4(clamp_plate(float4(glint*(exposure/count),0))),wp);
+        dst.write(half4(average(a*scale,count,tint)),wp);
+        glossy.write(half4(average(b*scale,count,float3(1))),wp);
     } else {
         float4 plate=average((a+b)*scale,count,float3(1));
         // No spatial filter on this path: variance is spare, and this
         // channel gets exactly the same shutter integral as the colour.
         if (orbit) plate.w=clamp_plate(float4(0,0,0,directStar*exposure/count)).w;
-        dst.write(half4(plate),p);
+        dst.write(half4(plate),wp);
     }
     if (spatial_filter(cam) || write_aov) {
         uint2 id=first==~0u ? uint2(~0u) : objects[first].label.xy;
@@ -221,21 +239,21 @@
             uint coverage=uint(round(255.f*covered/count));
             id=uint2((shell-1u)|0x80000000u,0xfffffe00u|coverage);
         }
-        labels.write(uint4(id,0,0),p);
+        labels.write(uint4(id,0,0),wp);
     }
     if (!temporal && (has_filter || has_photons || has_volumetrics || write_aov))
-        geometry.write(half4(float4(normal.xyz,clamp(normal.w,0.f,65000.f))),p);
+        geometry.write(half4(float4(normal.xyz,clamp(normal.w,0.f,65000.f))),wp);
     if (spatial_filter(cam) || write_aov) {
         // Keep the 0.015 demodulation floor when dst was divided by tint (so remodulation is exact
         // and firefly-free); lower to 0.002 only when writing an undemodulated guide/AOV (e.g. OIDN at passes=0).
         float3 guideAlbedo = spatial_filter(cam) ? tint : clamp(base.rgb,.002f,65000.f);
-        albedo.write(half4(float4(guideAlbedo,clamp(base.w,-1.f,65000.f))),p);
+        albedo.write(half4(float4(guideAlbedo,clamp(base.w,-1.f,65000.f))),wp);
     }
     if (spatial_filter(cam)) {
         if (studio_mis) {
             float angular=sqrt(saturate(1-dot(normal.xyz,normal.xyz)));
-            specularAlbedo.write(half4(half3(saturate(fresnel/guidesN)),half(angular)),p);
+            specularAlbedo.write(half4(half3(saturate(fresnel/guidesN)),half(angular)),wp);
         }
-        if (!temporal) hitDistance.write(float4(distanceSum/max(distances,1.f)),p);
+        if (!temporal) hitDistance.write(float4(distanceSum/max(distances,1.f)),wp);
     }
 }

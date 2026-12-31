@@ -88,8 +88,9 @@ area >=4096 px², a single key and no exclusions. Pick stationary texture on the
 same plane. The artwork still maps from the ROI or its own pin.surface.
 Example: bloodshot track --input shot.mov --to 360 --reference 80 --roi 640,590,460,250 --model homography --adaptive --mask wood.json > plane.json
 
-Before the reference: at most 256 pictures and 512 MiB of gray pixels
-(64 pictures at UHD). Bidirectional mode accepts up to 4096x2160 pixels.
+Before the reference: buffered up to 512 MiB of gray pixels at a time
+(64 pictures per chunk at UHD), decoding longer spans backward in chunks.
+Bidirectional mode accepts up to 4096x2160 pixels.
 Anchor JSON on stdout: chronological rows. Each 3x3 matrix maps from the reference,
 which is recorded when different from START. Only --recover and --adaptive can resume after loss.
 Draw pin surfaces on the reference; pin.in remains an absolute picture.
@@ -263,6 +264,7 @@ run_golden() {
   scratch_cache="$(mktemp -d "${TMPDIR:-/tmp}/bloodshot-golden-cache.XXXXXX")"
   trap cleanup_golden EXIT
   if needs_rebuild "$runner" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"; then
+    require_linux_ui_headers || return 1
     : > "$scratch/started"
     cp -cR workspace.blood src tools pkg "$scratch/" 2>/dev/null || cp -R workspace.blood src tools pkg "$scratch/"
     driver="$scratch/src/examples/flagship/golden_driver.blood"
@@ -299,8 +301,9 @@ BLOOD
 BLOOD
     scratch_cache_env="$scratch_cache"
     if [[ $WINDOWS == 1 ]]; then scratch_cache_env="$(cygpath -w "$scratch_cache")"; fi
-    (cd "$scratch" && BLOOD_CACHE_DIR="$scratch_cache_env" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
+    (cd "$scratch" && unset BLOOD_DB && BLOOD_CACHE_DIR="$scratch_cache_env" "$BLOOD" build bloodshot.golden_driver.main -o "$scratch/runner") >&2
     [[ -f "$scratch/runner" ]] || mv "$scratch/runner$BIN_SUFFIX" "$scratch/runner"
+    reject_linux_ui_stub_bin "$scratch/runner" "golden_driver" "./scripts/bloodshot golden" || return 1
     publish_build "$scratch/runner" "$runner" "$scratch/started" "${bloodshot_inputs[@]}" "$ROOT/scripts/bloodshot" "$ROOT/scripts/lib"
   fi
   echo "golden: 960x540 @ 1x; each 30px tile allows ±1 in RGBA means and standard deviations; repeats must match exactly"
@@ -321,7 +324,9 @@ usage: bloodshot render <film> [out.mp4] [options]
   --from f34 --to f154          Exact half-open frame range (120 frames)
   --from 500ms --to 2.5s        Or use timestamps; bare numbers are milliseconds
   --fps 60 --size 1920x1080     Output rate and dimensions
+  --layout-size                 Render at 1 px per layout point (keeps framing, fps, shutter, audio)
   --shutter-samples auto        Or 1..16; --shutter-deg 0..360
+  --shutter-range 0..60:8       Per-range [START, END) shutter taps (1..16); repeatable or comma-separated
   --set SPOT_IN=+500ms          Adjust a named cue. See bloodshot params <film>.
   --around SPOT_IN              Render the revised action. --from or --to overrides that edge.
   --pad 250ms                   Add pre/post-roll to the cue (or f12 for twelve frames on each side)
@@ -355,7 +360,7 @@ USAGE
         if [[ $# -gt 1 && "${2:-}" != --* ]]; then
           case "$1" in
             --still|--stills|--trace-detail|--temporal-merge|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
-            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--preset|--chunk|--shutter-samples|\
+            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--audio-copy|--audio-bitrate|--preset|--chunk|--shutter-samples|--shutter-range|\
             --shutter-deg|--shutter-kernel|--dump-layout|--crop|--out|-o|--render|--set|--params-json|\
             --pick|--pick-dist|--export-glb)
               render_flags+=("$2")
@@ -372,10 +377,19 @@ USAGE
     esac
   done
   if [[ -n "$render_timeout" && "$render_timeout" != "0" ]]; then
-    if ! [[ "$render_timeout" =~ ^[0-9]+$ ]] || (( render_timeout < 1 )); then
-      echo "bloodshot render: invalid --timeout '$render_timeout' (expected integer seconds >= 1)" >&2
+    local raw_timeout="$render_timeout"
+    if ! [[ "$render_timeout" =~ ^[0-9]+$ ]]; then
+      echo "bloodshot render: invalid --timeout '$raw_timeout' (expected integer seconds >= 1)" >&2
       exit 2
     fi
+    # Strip leading zeros before arithmetic so values like 08/010 are base-10, not octal.
+    render_timeout="${render_timeout#"${render_timeout%%[!0]*}"}"
+    if [[ -z "$render_timeout" ]] || (( ${#render_timeout} > 18 )) || (( 10#$render_timeout < 1 )); then
+      echo "bloodshot render: invalid --timeout '$raw_timeout' (expected integer seconds >= 1)" >&2
+      exit 2
+    fi
+  else
+    render_timeout=0
   fi
   ex="${render_pos[0]:-}"
   if [[ ${#render_pos[@]} -gt 2 ]]; then
@@ -384,7 +398,7 @@ USAGE
   fi
   build_if_needed "$ex"
   out="$(caller_path "${render_pos[1]:-$ROOT/target/${EXAMPLE_NAME}.mp4}")"
-  if (( render_timeout > 0 )); then
+  if (( 10#$render_timeout > 0 )); then
     wd_flag="$ROOT/target/.bloodshot_wd_$$.timeout"
     rm -f "$wd_flag"
     # Exec inside the backgrounded shell directly (not the subshell function

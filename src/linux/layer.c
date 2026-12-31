@@ -72,29 +72,34 @@ static const float k_srgb_lin[256] = {
 static float lin(float t) {
   return t <= .04045f ? t / 12.92f : powf((t + .055f) / 1.055f, 2.4f);
 }
-static uint8_t byte(float t) { return (uint8_t)(255.f * unit(t) + .5f); }
 static Pixel load(const uint8_t *b) {
   return (Pixel){k_srgb_lin[b[2]], k_srgb_lin[b[1]], k_srgb_lin[b[0]],
                  b[3] / 255.f};
 }
-static inline Pixel clamp01_px(Pixel v) {
-  return (Pixel){fminf(fmaxf(v[0], 0.f), 1.f), fminf(fmaxf(v[1], 0.f), 1.f),
-                 fminf(fmaxf(v[2], 0.f), 1.f), fminf(fmaxf(v[3], 0.f), 1.f)};
+static inline float clamp01_f(float x) {
+  return x > 0.f ? (x < 1.f ? x : 1.f) : 0.f;
 }
-static void store(uint8_t *b, Pixel v) {
+static inline Pixel clamp01_px(Pixel v) {
+  return (Pixel){clamp01_f(v[0]), clamp01_f(v[1]),
+                 clamp01_f(v[2]), clamp01_f(v[3])};
+}
+// Vectorized IEC 61966-2-1 linear-to-sRGB fit (max error < 7e-7 across [0, 1]).
+static inline Pixel encode_srgb_px(Pixel v) {
   Pixel c = clamp01_px(v);
   Pixel s = __builtin_elementwise_sqrt(__builtin_elementwise_sqrt(c));
   Pixel p = ((((((-0.0719658426f * s + 0.376334839f) * s - 0.865389785f) * s + 1.17733616f) * s - 1.13820809f) * s +
       1.45586885f) * s + 0.124537033f) * s - 0.0585134138f;
-  Pixel e = {c.b < .0031308f ? 12.92f * c.b : p.b,
-             c.g < .0031308f ? 12.92f * c.g : p.g,
-             c.r < .0031308f ? 12.92f * c.r : p.r,
-             c.a};
-  e = clamp01_px(e) * 255.f + .5f;
-  b[0] = (uint8_t)e[0];
-  b[1] = (uint8_t)e[1];
-  b[2] = (uint8_t)e[2];
-  b[3] = (uint8_t)e[3];
+  return clamp01_px((Pixel){c.r < .0031308f ? 12.92f * c.r : p.r,
+                            c.g < .0031308f ? 12.92f * c.g : p.g,
+                            c.b < .0031308f ? 12.92f * c.b : p.b,
+                            c.a});
+}
+static void store(uint8_t *b, Pixel v) {
+  Pixel e = encode_srgb_px(v) * 255.f + .5f;
+  b[0] = (uint8_t)e.b;
+  b[1] = (uint8_t)e.g;
+  b[2] = (uint8_t)e.r;
+  b[3] = (uint8_t)e.a;
 }
 static float dot(RGB a, RGB b) {
   RGB t = a * b;
@@ -231,50 +236,93 @@ static Pixel grade(Pixel c, const float *p) {
   RGB v = balance(x, (RGB){p[1], p[2], p[3]});
   for (int i = 0; i < 3; i++) {
     float x = v[i] * (p[10 + i] - p[4 + i]) + p[4 + i];
-    v[i] = copysignf(powf(fabsf(x), 1 / p[7 + i]), x);
+    v[i] = p[7 + i] == 1.f ? x : copysignf(powf(fabsf(x), 1 / p[7 + i]), x);
   }
   v = saturate_ok(v * p[13] + (1 - p[13]) * p[14], p[15]);
   for (int i = 0; i < 3; ++i)
     c[i] = fminf(65504, fmaxf(-65504, v[i])) * c.a;
   return c;
 }
+enum { LAYER_PAR_PIXELS = 16384u };
+static inline void layer_dispatch(Plane a, RowFn fn, void *ctx) {
+  if ((uint64_t)a.w * (uint64_t)a.h >= LAYER_PAR_PIXELS) bs_rows((unsigned)a.h, fn, ctx);
+  else for (unsigned y = 0; y < (unsigned)a.h; y++) fn(ctx, y);
+}
+typedef struct {
+  Plane a;
+  Pixel *tmp;
+  RGB u, v, w, edges[5];
+  float left, top, x1, y1;
+  int nedges;
+  bool valid;
+} ProjectJob;
+static void project_row(void *ctx, unsigned yi) {
+  const ProjectJob *jb = ctx;
+  const Plane a = jb->a;
+  const RGB u = jb->u, v = jb->v, w = jb->w;
+  const int y = (int)yi;
+  Pixel *out = jb->tmp + (size_t)yi * (size_t)a.w;
+  for (int x = 0; x < a.w; x++) {
+    RGB pos = {x + .5f, y + .5f, 1};
+    float z = dot(w, pos), coverage = (jb->valid && z > 0);
+    for (int k = 0; k < jb->nedges; k++)
+      coverage *= unit(dot(jb->edges[k], pos) + .5f);
+    Pixel color = {0};
+    if (coverage) {
+      float s = dot(u, pos) / z, t = dot(v, pos) / z;
+      float dx = (u.x - w.x * s) / z, dy = (v.x - w.x * t) / z,
+            ex = (u.y - w.y * s) / z, ey = (v.y - w.y * t) / z;
+      int taps = fmaxf(dx * dx + dy * dy, ex * ex + ey * ey) > 4 ? 4 : 1;
+      for (int j = 0; j < taps; j++) {
+        float i1 = taps == 1 ? 0 : (j & 1 ? .25f : -.25f),
+              i2 = taps == 1 ? 0 : (j & 2 ? .25f : -.25f);
+        float sx = fmaxf(jb->left, fminf(jb->x1 - .5f, s + dx * i1 + ex * i2)),
+              sy = fmaxf(jb->top, fminf(jb->y1 - .5f, t + dy * i1 + ey * i2));
+        color += bilinear(a, sx - .5f, sy - .5f) * (coverage / taps);
+      }
+    }
+    out[x] = color;
+  }
+}
 static void project(Plane a, Pixel *tmp, const float *p) {
   float x0 = fmaxf(0, p[10]), y0 = fmaxf(0, p[11]), x1 = fminf(a.w, p[12]),
         y1 = fminf(a.h, p[13]);
   RGB u = {p[1], p[4], p[7]}, v = {p[2], p[5], p[8]}, w = {p[3], p[6], p[9]};
-  RGB edges[5] = {u - x0 * w, v - y0 * w, x1 * w - u, y1 * w - v,
-                  (RGB){0, 0, p[14]} - w};
+  ProjectJob jb = {
+      .a = a, .tmp = tmp, .u = u, .v = v, .w = w,
+      .edges = {u - x0 * w, v - y0 * w, x1 * w - u, y1 * w - v, (RGB){0, 0, p[14]} - w},
+      .left = fminf(x0 + .5f, (x0 + x1) * .5f),
+      .top = fminf(y0 + .5f, (y0 + y1) * .5f),
+      .x1 = x1, .y1 = y1, .nedges = p[14] ? 5 : 4,
+      .valid = x1 > x0 && y1 > y0 && p[14] >= 0,
+  };
   for (unsigned i = 0; i < 5; i++) {
-    float norm = hypotf(edges[i].x, edges[i].y);
-    edges[i] =
-        norm > 0 ? edges[i] / norm : (RGB){0, 0, edges[i].z >= 0 ? 1 : -1};
+    float norm = hypotf(jb.edges[i].x, jb.edges[i].y);
+    jb.edges[i] = norm > 0 ? jb.edges[i] / norm : (RGB){0, 0, jb.edges[i].z >= 0 ? 1 : -1};
   }
-  float left = fminf(x0 + .5f, (x0 + x1) * .5f),
-        top = fminf(y0 + .5f, (y0 + y1) * .5f);
-  for (int y = 0; y < a.h; y++)
-    for (int x = 0; x < a.w; x++) {
-      RGB pos = {x + .5f, y + .5f, 1};
-      float z = dot(w, pos),
-            coverage = (x1 > x0 && y1 > y0 && z > 0 && p[14] >= 0);
-      for (int k = 0; k < (p[14] ? 5 : 4); k++)
-        coverage *= unit(dot(edges[k], pos) + .5f);
-      Pixel color = {0};
-      if (coverage) {
-        float s = dot(u, pos) / z, t = dot(v, pos) / z;
-        float dx = (u.x - w.x * s) / z, dy = (v.x - w.x * t) / z,
-              ex = (u.y - w.y * s) / z, ey = (v.y - w.y * t) / z;
-        int taps = fmaxf(dx * dx + dy * dy, ex * ex + ey * ey) > 4 ? 4 : 1;
-        for (int j = 0; j < taps; j++) {
-          float i1 = taps == 1 ? 0 : (j & 1 ? .25f : -.25f),
-                i2 = taps == 1 ? 0 : (j & 2 ? .25f : -.25f);
-          float sx = fmaxf(left, fminf(x1 - .5f, s + dx * i1 + ex * i2)),
-                sy = fmaxf(top, fminf(y1 - .5f, t + dy * i1 + ey * i2));
-          color += bilinear(a, sx - .5f, sy - .5f) * (coverage / taps);
-        }
-      }
-      tmp[y * a.w + x] = color;
-    }
-  memcpy(a.v, tmp, a.w * a.h * sizeof(Pixel));
+  layer_dispatch(a, project_row, &jb);
+  memcpy(a.v, tmp, (size_t)a.w * (size_t)a.h * sizeof(Pixel));
+}
+typedef struct { Plane a; const float *p; float amount; } PixelFxJob;
+static void grade_row(void *ctx, unsigned yi) {
+  const PixelFxJob *jb = ctx;
+  Pixel *row = jb->a.v + (size_t)yi * (size_t)jb->a.w;
+  const float amount = jb->amount, keep = 1 - amount;
+  for (int x = 0; x < jb->a.w; x++)
+    row[x] = keep * row[x] + amount * grade(row[x], jb->p);
+}
+static void invert_row(void *ctx, unsigned yi) {
+  const PixelFxJob *jb = ctx;
+  Pixel *row = jb->a.v + (size_t)yi * (size_t)jb->a.w;
+  for (int x = 0; x < jb->a.w; x++)
+    for (int j = 0; j < 3; j++)
+      row[x][j] = fmaxf(0, row[x].a - row[x][j]);
+}
+static void key_row(void *ctx, unsigned yi) {
+  const PixelFxJob *jb = ctx;
+  Pixel *row = jb->a.v + (size_t)yi * (size_t)jb->a.w;
+  for (int x = 0; x < jb->a.w; x++)
+    row[x] = key(row[x], jb->p);
 }
 #include "fx_color.h"
 #include "fx_grain.h"
@@ -283,6 +331,37 @@ static void project(Plane a, Pixel *tmp, const float *p) {
 #include "fx_glow.h"
 #include "fx_wrap.h"
 #include "fx_surface.h"
+typedef struct {
+  Pixel *dst;
+  const Pixel *src;
+  int w, sw, pad;
+} ShadowPadJob;
+static void shadow_pad_row(void *ctx, unsigned yi) {
+  const ShadowPadJob *j = ctx;
+  memcpy(j->dst + (size_t)((int)yi + j->pad) * j->sw + j->pad,
+         j->src + (size_t)yi * j->w, (size_t)j->w * sizeof(Pixel));
+}
+typedef struct {
+  Plane a, shadow;
+  int pad;
+  float dx, dy, opacity;
+  Pixel tint;
+  bool shadow_only;
+} ShadowCompJob;
+static void shadow_comp_row(void *ctx, unsigned yi) {
+  const ShadowCompJob *j = ctx;
+  const int y = (int)yi, w = j->a.w, pad = j->pad;
+  const Plane shadow = j->shadow;
+  const float dx = j->dx, sy = (float)(pad + y) - j->dy, opacity = j->opacity;
+  const Pixel tint = j->tint;
+  const bool shadow_only = j->shadow_only;
+  Pixel *restrict row = j->a.v + (size_t)y * w;
+  for (int x = 0; x < w; x++) {
+    Pixel fg = shadow_only ? (Pixel){0} : row[x];
+    float alpha = bilinear(shadow, (float)(pad + x) - dx, sy).a * opacity;
+    row[x] = fg + tint * alpha * (1 - fg.a);
+  }
+}
 static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInputs *inputs) {
   if (p[0]==18) return surface_warp(a,tmp,p,inputs);
   if (p[0]==10) return layer_glow(a,tmp,p,amount);
@@ -294,7 +373,6 @@ static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInp
   if (p[0]==16) return film_grain(a,p);
   if (p[0]==15) return lookup(a,p,inputs);
   if (p[0]==19) return secondary(a,p,amount);
-  int n = a.w * a.h;
   if (p[0] == 1 && p[1] >= 0 && p[1] <= 250) {
     blur(a, tmp, p[1] * .5f, !p[2]);
     return true;
@@ -311,20 +389,33 @@ static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInp
     // Keep the filter halo outside the viewport until after the shift.
     int pad = ceilf(1.5f * p[1]) + ceilf(p[2]) + 1;
     int sw = a.w + 2 * pad, sh = a.h + 2 * pad;
-    Pixel *copy = calloc(2ull * sw * sh, sizeof(Pixel));
+    size_t sn = (size_t)sw * (size_t)sh;
+    float sigma = p[1] * .5f;
+    bool do_spread = p[2] != 0.f, do_blur = sigma > .0001f;
+    Pixel *copy = calloc((do_spread || do_blur ? 2u : 1u) * sn, sizeof(Pixel));
     if (!copy)
       return false;
-    for (int y = 0; y < a.h; y++)
-      memcpy(copy + (y + pad) * sw + pad, a.v + y * a.w, a.w * sizeof(Pixel));
+    bool par = (uint64_t)a.w * (uint64_t)a.h >= 32768u;
+    ShadowPadJob pj = {copy, a.v, a.w, sw, pad};
+    if (par) bs_rows((unsigned)a.h, shadow_pad_row, &pj);
+    else for (unsigned y = 0; y < (unsigned)a.h; y++)
+      shadow_pad_row(&pj, y);
     Plane shadow = {copy, sw, sh};
-    matte(shadow, copy + sw * sh, -p[2], 0, 0);
-    blur(shadow, copy + sw * sh, p[1] * .5f, false);
-    for (int i = 0; i < n; i++) {
-      Pixel fg = p[9] ? (Pixel){0} : a.v[i];
-      float alpha =
-          bilinear(shadow, pad + i % a.w - p[3], pad + i / a.w - p[4]).a * p[8];
-      a.v[i] = fg + (Pixel){p[5], p[6], p[7], 1} * alpha * (1 - fg.a);
+    Pixel *scratch = (do_spread || do_blur) ? copy + sn : NULL;
+    if (do_spread) {
+      Pixel *out = matte_into(shadow, scratch, -p[2], 0, 0);
+      if (out != shadow.v) {
+        scratch = shadow.v;
+        shadow.v = out;
+      }
     }
+    if (do_blur)
+      blur(shadow, scratch, sigma, false);
+    ShadowCompJob cj = {a, shadow, pad, p[3], p[4], p[8],
+                        (Pixel){p[5], p[6], p[7], 1}, p[9] != 0.f};
+    if (par) bs_rows((unsigned)a.h, shadow_comp_row, &cj);
+    else for (unsigned y = 0; y < (unsigned)a.h; y++)
+      shadow_comp_row(&cj, y);
     free(copy);
     return true;
   }
@@ -342,21 +433,23 @@ static bool apply(Plane a, Pixel *tmp, const float *p, float amount, const FxInp
     if (neutral) return true;
     if (bs_consume_fault())
       return reject("fx_grade compute encoder unavailable");
-    for (int i = 0; i < n; i++)
-      a.v[i] = (1-amount)*a.v[i] + amount*grade(a.v[i], p);
+    PixelFxJob jb = {a, p, amount};
+    layer_dispatch(a, grade_row, &jb);
     return true;
   }
   if (p[0] == 2) {
     if (bs_consume_fault())
       return reject("fx_invert compute encoder unavailable");
-    for (int i = 0; i < n; i++)
-      for (int j = 0; j < 3; j++)
-        a.v[i][j] = fmaxf(0, a.v[i].a - a.v[i][j]);
+    PixelFxJob jb = {a, p, amount};
+    layer_dispatch(a, invert_row, &jb);
     return true;
   }
   if (p[0] == 3 || p[0] == 4) {
-    for (int i = 0; i < n; i++)
-      a.v[i] = key(a.v[i], p);
+    bool chroma = p[0] == 3;
+    if (!(chroma ? p[7] : p[4]) && !(chroma ? p[8] : p[5]))
+      return true;
+    PixelFxJob jb = {a, p, amount};
+    layer_dispatch(a, key_row, &jb);
     return true;
   }
   return reject("unsupported Linux effect");
@@ -388,7 +481,7 @@ static float blend(unsigned mode, float b, float s) {
 }
 // Reuse up to 32 MiB per slot (covers 1920x1080 RGBA32F) to avoid repeated
 // mmap/page-fault/munmap churn; larger canvases use transient malloc/free.
-// Slot 0: stack() scratch. Slot 1: composite/optics src. Slot 2: lens mid.
+// Slot 0: stack() scratch. Slot 1: composite/optics src. Slot 2: lens mid / cinema glow.
 enum { LAYER_SCRATCH_SLOTS = 3, LAYER_SCRATCH_CAP = 2u << 20 };
 static _Thread_local struct {
   Pixel *ptr;
@@ -483,7 +576,10 @@ static void comp_row(void *ctx, unsigned yi) {
     for (int ch = 0; ch < 3; ch++)
       f[ch] = !has_mode ? unit(f[ch]) : fmaxf(0, f[ch]);
     f.a = unit(f.a);
-    if (has_mode && !f.a) continue;
+    // Add (4) accepts pure-emissive premultiplied light (alpha 0, RGB > 0) such as
+    // additive shader stamps; other modes may divide by f.a and require f.a > 0.
+    if (has_mode && !f.a && (mode != 4u || !(f.r > 0.f || f.g > 0.f || f.b > 0.f)))
+      continue;
     f *= p7;
     Pixel b = load(row_dst + 4 * xi);
     if (has_mode && b.a * f.a > 0) {

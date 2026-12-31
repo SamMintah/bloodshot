@@ -229,8 +229,9 @@ kernel void shader_stamp_pass(
             float seed = s[10];
             float3 tint = max(float3(s[11], s[12], s[13]), float3(0.0f));
             float tmax = max(tint.r, max(tint.g, tint.b));
-            // A warm beam burns incandescent where it is hottest: its flare leans to orange.
-            float warmth = clamp((tint.r - tint.b) / max(tmax, 1.0e-4f), 0.0f, 1.0f);
+            // A warm beam burns incandescent where it is hottest: its flare leans to orange,
+            // unless flags >= 0.5 (preserve_hue) keeps the core, fringe and halation on tint's hue.
+            float warmth = s[15] >= 0.5f ? 0.0f : clamp((tint.r - tint.b) / max(tmax, 1.0e-4f), 0.0f, 1.0f);
             float3 hot = tint + warmth * tmax * float3(0.0f, 0.13f, 0.07f);
             float3 ember = tint + warmth * tmax * float3(0.0f, 0.21f, 0.09f);
             // The core is white-hot: a warm white on a warm beam, a faintly cool one on a cool beam.
@@ -248,10 +249,13 @@ kernel void shader_stamp_pass(
                 float body = taper * ripple;
                 E += white * (2.5f * pow(lum, 0.3f) * body * ob_gauss(d, core * (0.95f + 0.45f * along)));
                 // The sheath, a mid glow and a wide volumetric haze, all of the tint.
-                // The glow and haze do not wrap round the head: past it they die within a few points.
-                float cap = exp(-max(lx - head, 0.0f) / (8.0f * core));
-                E += tint * (body * (7.5f * exp(-d / (core * (1.6f + 1.6f * along))) + cap *
-                    (0.82f * exp(-d / (5.0f * core)) + 0.13f * exp(-d / (30.0f * core)))));
+                // Gaussian caps keep zero slope at the head (no vertical crease) and vanish before 80 * core.
+                float past_head = max(lx - head, 0.0f);
+                float cap_mid = ob_gauss(past_head, 8.0f * core);
+                float cap_haze = ob_gauss(past_head, 18.0f * core);
+                E += tint * (body * (7.5f * exp(-d / (core * (1.6f + 1.6f * along))) +
+                    cap_mid * 0.82f * exp(-d / (5.0f * core)) +
+                    cap_haze * 0.13f * exp(-d / (30.0f * core))));
             }
             if (e > 0.001f) {
                 // The impact flare at the head. Every term decays below float32 noise past its Gaussian/exp tail.

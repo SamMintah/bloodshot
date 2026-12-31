@@ -3,6 +3,8 @@
 // presentation index decides which CVPixelBuffer to return. Metal receives the original
 // IOSurface unless an oriented plate needs a pooled VideoToolbox rotation.
 #import "video_reader_internal.h"
+#import "video_reader_png.h"
+#import "video_reader_pixels.h"
 #import <IOSurface/IOSurface.h>
 
 #import "media_shared.h"
@@ -27,10 +29,13 @@
     CVPixelBufferRelease(rotated);
     CVPixelBufferPoolRelease(pool);
     CVPixelBufferPoolRelease(gbr_pool);
+    CVPixelBufferPoolRelease(png_pool);
+    for (uint32_t i = 0; i < BS_VIDEO_DEEP_RING; ++i) deep_ring[i] = nil;
     if (rotation) {
         VTPixelRotationSessionInvalidate(rotation);
         CFRelease(rotation);
     }
+    if (format) CFRelease(format);
     free(frames);
 }
 @end
@@ -73,8 +78,9 @@ BLOODSHOT_EXPORT void bloodshot_video_preview_cache(uint32_t enabled) {
 static size_t video_surface_bytes(CVPixelBufferRef pixels) {
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
     size_t stride = CVPixelBufferGetBytesPerRow(pixels), height = CVPixelBufferGetHeight(pixels);
+    size_t bpp = CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_64RGBALE ? 8u : 4u;
     if (!surface || !height || !stride || stride > BS_BACK_BYTES / height ||
-        CVPixelBufferGetWidth(pixels) > stride / 4) return SIZE_MAX;
+        CVPixelBufferGetWidth(pixels) > stride / bpp) return SIZE_MAX;
     size_t bytes = IOSurfaceGetAllocSize(surface);
     if (!bytes) return SIZE_MAX;
     bytes = MAX(bytes, MAX(stride * height, CVPixelBufferGetDataSize(pixels)));
@@ -126,59 +132,6 @@ static BsVideoBackstep *video_back_step(BsVideoReader *r, uint64_t handle, uint3
         break;
     }
     return b->slots ? b : NULL;
-}
-
-// Pack a full-range 8-bit bi-planar 4:4:4 H.264 GBR buffer (plane 0: Y=G, plane 1: Cb=B, Cr=R)
-// into a pooled IOSurface-backed 32BGRA buffer with zero color-matrix conversion.
-static CVPixelBufferRef video_gbr_to_bgra(BsVideoReader *r, CVPixelBufferRef src) {
-    size_t w = r->width, h = r->height;
-    if (CVPixelBufferGetPixelFormatType(src) != kCVPixelFormatType_444YpCbCr8BiPlanarFullRange ||
-        CVPixelBufferGetPlaneCount(src) != 2 ||
-        CVPixelBufferGetWidth(src) != w || CVPixelBufferGetHeight(src) != h ||
-        CVPixelBufferGetWidthOfPlane(src, 0) != w || CVPixelBufferGetHeightOfPlane(src, 0) != h ||
-        CVPixelBufferGetWidthOfPlane(src, 1) != w || CVPixelBufferGetHeightOfPlane(src, 1) != h)
-        return NULL;
-    CVPixelBufferRef dst = NULL;
-    os_unfair_lock_lock(&r->gbr_lock);
-    CVReturn created = CVPixelBufferPoolCreatePixelBuffer(NULL, r->gbr_pool, &dst);
-    os_unfair_lock_unlock(&r->gbr_lock);
-    if (created != kCVReturnSuccess || !dst) return NULL;
-    if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-        CVPixelBufferRelease(dst);
-        return NULL;
-    }
-    if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
-        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
-        CVPixelBufferRelease(dst);
-        return NULL;
-    }
-    const uint8_t *g_base = CVPixelBufferGetBaseAddressOfPlane(src, 0);
-    const uint8_t *br_base = CVPixelBufferGetBaseAddressOfPlane(src, 1);
-    uint8_t *d_base = CVPixelBufferGetBaseAddress(dst);
-    size_t g_stride = CVPixelBufferGetBytesPerRowOfPlane(src, 0);
-    size_t br_stride = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
-    size_t d_stride = CVPixelBufferGetBytesPerRow(dst);
-    bool ok = g_base && br_base && d_base && g_stride >= w && br_stride >= w * 2 && d_stride >= w * 4;
-    if (ok) {
-        for (size_t y = 0; y < h; ++y) {
-            const uint8_t *g = g_base + y * g_stride;
-            const uint8_t *br = br_base + y * br_stride;
-            uint8_t *d = d_base + y * d_stride;
-            for (size_t x = 0; x < w; ++x) {
-                d[x * 4 + 0] = br[x * 2 + 0];
-                d[x * 4 + 1] = g[x];
-                d[x * 4 + 2] = br[x * 2 + 1];
-                d[x * 4 + 3] = 255;
-            }
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(dst, 0);
-    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
-    if (!ok) {
-        CVPixelBufferRelease(dst);
-        return NULL;
-    }
-    return dst;
 }
 
 // VT can complete in any order. Each submitted picture owns one slot until the batch drains;
@@ -247,6 +200,15 @@ static bool video_submit(BsVideoReader *r, uint32_t decode, int64_t wanted, BsVi
         if (sample) CFRelease(sample);
         return bs_video_fail(bs_ns_error_text(@"could not read video sample", error).UTF8String);
     }
+    if (r->is_png) {
+        CVPixelBufferRef px = image ? bs_video_png_decode(r, sample) : NULL;
+        CFRelease(sample);
+        if (!image) return true;
+        if (!px) return false;
+        if (!image->allowance || video_surface_bytes(px) <= image->allowance) image->pixels = px;
+        else CVPixelBufferRelease(px);
+        return true;
+    }
     OSStatus status = VTDecompressionSessionDecodeFrame(r->decoder, sample, flags, image, NULL);
     CFRelease(sample);
     if (status) return bs_video_status("could not submit video sample", status);
@@ -282,7 +244,7 @@ static CVPixelBufferRef video_pixels(BsVideoReader *r, uint32_t index, BsVideoBa
     }
     if (restart) r->run_start = r->next = frame.sync;
     uint32_t limit = frame.decode + 1;
-    if (sequential && !restart && limit < r->next + BS_VIDEO_BATCH)
+    if (!r->is_png && sequential && !restart && limit < r->next + BS_VIDEO_BATCH)
         limit = MIN(r->samples, r->next + BS_VIDEO_BATCH);
 
     // Leave room for the requested picture and its neighbor. The remaining indices
@@ -311,8 +273,10 @@ static CVPixelBufferRef video_pixels(BsVideoReader *r, uint32_t index, BsVideoBa
             }
         }
     } @finally {
-        OSStatus status = VTDecompressionSessionWaitForAsynchronousFrames(r->decoder);
-        if (status) atomic_store(&r->decode_error, status);
+        if (r->decoder) {
+            OSStatus status = VTDecompressionSessionWaitForAsynchronousFrames(r->decoder);
+            if (status) atomic_store(&r->decode_error, status);
+        }
     }
     if (!submitted) return NULL;
     OSStatus status = atomic_load(&r->decode_error);
@@ -327,22 +291,50 @@ static CVPixelBufferRef video_pixels(BsVideoReader *r, uint32_t index, BsVideoBa
     return NULL;
 }
 
-static bool copy_bgra(BsVideoReader *r, CVPixelBufferRef pixels, uint8_t *out) {
-    size_t row = (size_t)r->width * 4, stride = CVPixelBufferGetBytesPerRow(pixels);
-    if (CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA || stride < row ||
-        CVPixelBufferGetWidth(pixels) != r->width || CVPixelBufferGetHeight(pixels) != r->height)
-        return bs_video_fail("unexpected video pixel format or dimensions");
-    if (CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
-        return bs_video_fail("could not lock decoded video pixels");
-    const uint8_t *src = CVPixelBufferGetBaseAddress(pixels);
-    if (src && stride == row) memcpy(out, src, row * r->height);
-    else if (src) {
-        for (size_t y = 0; y < r->height; ++y) {
-            memcpy(out + y * row, src + y * stride, row);
+// Switch a >8-bit reader between 32BGRA (8-bit canvases and frame_bgra) and 64RGBALE
+// (active deep canvas). 8-bit sources and 8-bit-only callers never recreate the session.
+static bool video_set_deep(BsVideoReader *r, uint64_t handle, bool want_deep) {
+    if (r->take || r->gbr_444 || !r->format) return true;
+    OSType target = (want_deep && r->deep_capable) ? kCVPixelFormatType_64RGBALE : kCVPixelFormatType_32BGRA;
+    if (r->decode_format == target) return true;
+    if (r->is_png) {
+        CVPixelBufferPoolRelease(r->png_pool);
+        r->png_pool = NULL;
+    } else {
+        VTDecompressionSessionRef next = NULL;
+        OSStatus status = bs_video_create_decoder(r, target, video_output, &next);
+        if (status) {
+            if (target == kCVPixelFormatType_64RGBALE) {
+                r->deep_capable = false;
+                return true;
+            }
+            return bs_video_status("could not create video decoder", status);
         }
+        if (r->decoder) {
+            VTDecompressionSessionInvalidate(r->decoder);
+            CFRelease(r->decoder);
+        }
+        r->decoder = next;
     }
-    CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
-    return src || bs_video_fail("decoded video has no pixels");
+    for (uint32_t i = 0; i < r->used; ++i) CVPixelBufferRelease(r->images[i].pixels);
+    r->used = 0;
+    CVPixelBufferRelease(r->rotated);
+    r->rotated = NULL;
+    CVPixelBufferPoolRelease(r->pool);
+    r->pool = NULL;
+    if (r->rotation) {
+        VTPixelRotationSessionInvalidate(r->rotation);
+        CFRelease(r->rotation);
+        r->rotation = NULL;
+    }
+    for (uint32_t i = 0; i < BS_VIDEO_DEEP_RING; ++i) r->deep_ring[i] = nil;
+    r->deep_cur = r->deep_next = 0;
+    r->run_start = r->next = 0;
+    r->last = UINT32_MAX;
+    atomic_store(&r->decode_error, noErr);
+    r->decode_format = target;
+    video_forget(handle);
+    return true;
 }
 
 // Look up under the table lock, then retain and serialize only this source during decode.
@@ -425,6 +417,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_video_frame_bgra_slice(uint64_t handle, uint
         @synchronized (r) {
             if (r->failed) return bs_video_fail("video decoder previously failed");
             @try {
+                if (!video_set_deep(r, handle, false)) return 0;
                 uint32_t index = frame_at(r, t_ns);
                 CVPixelBufferRef pixels = video_pixels(r, index, NULL);
                 if (pixels) return copy_bgra(r, pixels, out) ? index + 1 : 0;
@@ -443,6 +436,16 @@ BLOODSHOT_EXPORT void bloodshot_video_close(uint64_t handle) {
     @autoreleasepool { (void)video_lookup(handle, true); }
 }
 
+BLOODSHOT_EXPORT uint64_t bloodshot_video_slot_path(uint32_t slot, uint8_t *out, uint64_t cap) {
+    if (slot >= BS_VIDEO_SLOTS) return 0;
+    @autoreleasepool {
+        pthread_mutex_lock(&g_video_mu);
+        BsVideoReader *r = g_video[slot].reader;
+        pthread_mutex_unlock(&g_video_mu);
+        return bs_video_copy_path(r, out, cap);
+    }
+}
+
 // The presentation index is immutable. Hashing a held picture needs neither a decode nor
 // a texture binding. Like frame_bgra, zero means an error and picture numbers start at one.
 BLOODSHOT_EXPORT uint64_t bloodshot_video_ordinal(uint64_t handle, uint64_t t_ns) {
@@ -451,37 +454,6 @@ BLOODSHOT_EXPORT uint64_t bloodshot_video_ordinal(uint64_t handle, uint64_t t_ns
         if (!r) return bs_video_fail("invalid or closed video handle");
         return frame_at(r, t_ns) + 1;
     }
-}
-
-// Only a non-identity oriented bind gets a session. One new buffer can replace any of
-// a full set of live external slots. The pool allocates on demand, never up front.
-static bool video_rotation_open(BsVideoReader *r) {
-    VTPixelRotationSessionRef session = NULL;
-    OSStatus status = VTPixelRotationSessionCreate(NULL, &session);
-    if (status) return bs_video_status("could not create video rotation session", status);
-    const CFStringRef turns[] = { kVTRotation_0, kVTRotation_CW90, kVTRotation_180, kVTRotation_CCW90 };
-    status = VTSessionSetProperty(session, kVTPixelRotationPropertyKey_Rotation, turns[r->orientation & 3u]);
-    if (!status && (r->orientation & BS_VIDEO_MIRROR))
-        status = VTSessionSetProperty(session, kVTPixelRotationPropertyKey_FlipHorizontalOrientation, kCFBooleanTrue);
-    if (status) {
-        CFRelease(session);
-        return bs_video_status("could not configure video rotation or reflection", status);
-    }
-    NSDictionary *attrs = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-        (NSString *)kCVPixelBufferWidthKey: @(r->display_width),
-        (NSString *)kCVPixelBufferHeightKey: @(r->display_height),
-        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
-    };
-    CVReturn result = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &r->pool);
-    if (result) {
-        CFRelease(session);
-        return bs_video_status("could not create oriented video buffer pool", result);
-    }
-    r->pool_limits = @{ (NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(UI_MAX_EXTERNAL + 1u) };
-    r->rotation = session;
-    return true;
 }
 
 // The reader owns just the last rotated picture. A Metal slot retains its own buffer
@@ -503,7 +475,8 @@ static CVPixelBufferRef video_plate_pixels(BsVideoReader *r, uint32_t index, uin
         r->failed = true;
         return NULL;
     }
-    if (CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA ||
+    OSType expected = r->decode_format == kCVPixelFormatType_64RGBALE ? kCVPixelFormatType_64RGBALE : kCVPixelFormatType_32BGRA;
+    if (CVPixelBufferGetPixelFormatType(pixels) != expected ||
         CVPixelBufferGetWidth(pixels) != r->width || CVPixelBufferGetHeight(pixels) != r->height) {
         bs_video_fail("unexpected video pixel format or dimensions");
         return NULL;
@@ -548,6 +521,11 @@ BLOODSHOT_EXPORT uint64_t bloodshot_video_bind(
         @synchronized (r) {
             if (r->failed) return bs_video_fail("video decoder previously failed");
             @try {
+                const bool deep_canvas = bs_canvas_deep_active();
+                if (!video_set_deep(r, handle, deep_canvas)) {
+                    video_forget(handle);
+                    return 0;
+                }
                 uint32_t flags = 0;
                 uint32_t index = frame_at(r, t_ns);
                 BsVideoBackstep *back = r->take ? NULL : video_back_step(r, handle, index);
@@ -556,6 +534,9 @@ BLOODSHOT_EXPORT uint64_t bloodshot_video_bind(
                     video_forget(handle);
                     return 0;
                 }
+                if (CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_64RGBALE)
+                    return video_bind_deep(r, pixels, index, orientation, flags, ui_host, target_4x, slot) ? 1 : 0;
+                if (deep_canvas && slot && slot <= UI_MAX_EXTERNAL) bs_film_video_set_bound((uint32_t)slot, nil);
                 // Handles can overlap numerically. Never retry in the other registry.
                 bool bound = target_4x
                     ? bs_canvas_4x_bind_video(target_4x, slot, pixels, flags)
